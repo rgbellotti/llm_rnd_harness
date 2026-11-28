@@ -1047,6 +1047,9 @@
         }
 
         .memory-form { display: flex; flex-direction: column; gap: 0.45rem; margin: 0.6rem 0; max-width: 42rem; }
+        .memory-links { border: 1px solid var(--h-border, #334455); border-radius: 4px; padding: 0.45rem 0.6rem; margin: 0.2rem 0; }
+        .memory-links legend { padding: 0 0.3rem; }
+        .memory-link { display: flex; gap: 0.4rem; align-items: flex-start; font-size: 0.85rem; margin: 0.2rem 0; }
         .memory-label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; }
         .memory-input, .memory-form textarea { width: 100%; box-sizing: border-box; background: var(--h-inset, #0a1a28); color: var(--h-text, #aaaa77); border: 1px solid var(--h-border, #334455); border-radius: 4px; font-family: ui-monospace, monospace; font-size: 0.85rem; padding: 0.35rem 0.45rem; }
         .memory-project { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; margin: 0.45rem 0; }

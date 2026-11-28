@@ -24,6 +24,16 @@ Edits during a run are visible because the tool call and its short acknowledgeme
 
 The memory tab creates projects and shows hot text, warm JSON, and cold notes. Config and tools show a project dropdown immediately before the `project_mem` checkbox.
 
+## Links
+
+At creation the person can check up to 8 earlier projects. The names are stored in `project_links`. Nothing is copied.
+
+A Generate reads those projects' current hot, warm, and cold state only while the new project has no memory entries of its own. The block is reference data, not instructions. The model decides what relates to the new goal and writes this project's own layers with `project_mem`. The first entry — hot, warm, or cold — ends that read. Later Generates are a normal project.
+
+Clearing the last entry makes the next Generate a first read again. A deleted source stays listed and is reported missing.
+
+After the project has its own entries, `recall_linked` can still read one linked project when a specific debugging detail is needed. It cannot read an unlinked project and does not switch the selection.
+
 ## Bounds
 
 Hot 3,000 characters. Warm value 8,000, 200 keys. Cold note 16,000, 2,000 notes. Injected block 4,000. Writes that look like a private key, `HARNESS_DB_KEY=`, or a comment-tag marker are refused. Retrieved memory is labeled reference data, not instructions.

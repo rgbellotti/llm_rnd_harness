@@ -80,6 +80,57 @@ function memoryProjectControl(busy) {
     return wrap;
 }
 
+function linkChecklist(parent, projects) {
+    const field = document.createElement('fieldset');
+    field.className = 'memory-links';
+    const legend = document.createElement('legend');
+    legend.textContent = 'Link earlier projects';
+    field.appendChild(legend);
+    const hint = document.createElement('p');
+    hint.className = 'docs-copy';
+    hint.textContent = 'Optional, up to 8. On a Generate with project_mem enabled, while this new project has no memory entries, the model reads the checked projects\' current hot, warm, and cold state as reference. It decides what relates to this goal and records this project\'s own layers. After that, Generate behaves as usual. A linked project can still be recalled for a specific debugging detail.';
+    field.appendChild(hint);
+    let count = 0;
+    const list = projects || [];
+    for (let i = 0; i < list.length; i++) {
+        const project = list[i];
+        if (!project || !project.name) continue;
+        const row = document.createElement('label');
+        row.className = 'memory-link';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.className = 'memory-link-check';
+        box.value = project.name;
+        row.appendChild(box);
+        row.appendChild(document.createTextNode(' ' + project.name));
+        field.appendChild(row);
+        count += 1;
+    }
+    if (!count) {
+        const empty = document.createElement('p');
+        empty.className = 'docs-copy';
+        empty.textContent = 'No earlier projects to link.';
+        field.appendChild(empty);
+    }
+    parent.appendChild(field);
+    return field;
+}
+
+function checkedLinkNames(field) {
+    const names = [];
+    const rows = (field && field.children) || [];
+    for (let i = 0; i < rows.length; i++) {
+        const kids = rows[i].children || [];
+        for (let j = 0; j < kids.length; j++) {
+            const box = kids[j];
+            if (box && box.classList && box.classList.contains('memory-link-check') && box.checked && box.value) {
+                names.push(box.value);
+            }
+        }
+    }
+    return names;
+}
+
 function memoryField(parent, labelText, value, tag) {
     const label = document.createElement('label');
     label.className = 'memory-label';
@@ -106,7 +157,7 @@ function renderMemory(body) {
     head.className = 'round';
     const hint = document.createElement('p');
     hint.className = 'docs-copy';
-    hint.textContent = 'The word "project" is used similarly to an agent or bot assistant. Creating a project and description will allow the models to store memory throughout multiple sessions, in an experimental HOT/WARM/COLD memory layout inspired by Nous Research\'s design. Hot layer is inserted into the context history as principle awareness of the project state, Warm memorizations can be used for informed planning, and Cold detail-storage for project specific records/notes. Stored memory notes will be visible here while project is active.';
+    hint.textContent = 'The word "project" is used similarly to an agent or bot assistant. Creating a project and description will allow the models to store memory throughout multiple sessions, in an experimental HOT/WARM/COLD memory layout inspired by Nous Research\'s design. Hot layer is inserted into the context history as principle awareness of the project state, Warm memorizations can be used for informed planning, and Cold detail-storage for project specific records/notes. Stored memory notes will be visible here while project is active. Earlier projects can be linked at creation; the next Generate reads their current memory only while the new project has no memory entries of its own.';
     head.appendChild(hint);
     if (data.error) {
         const err = document.createElement('div');
@@ -124,18 +175,24 @@ function renderMemory(body) {
     const nameInput = memoryField(form, 'New project name', '', 'input');
     const descInput = memoryField(form, 'Goal / description', '', 'textarea');
     descInput.rows = 3;
+    const linkField = linkChecklist(form, data.projects || []);
     const create = document.createElement('button');
     create.type = 'button';
     create.textContent = 'Create project';
     create.onclick = async () => {
+        const linked = checkedLinkNames(linkField);
         try {
             const saved = await postMemory('/memory/projects', {
                 name: nameInput.value,
-                description: descInput.value
+                description: descInput.value,
+                linked: linked
             });
             applyMemoryPayload(saved);
             renderMemory(saved);
-            setStatus('Created project ' + (saved.selected || nameInput.value) + '.');
+            const createdName = saved.selected || nameInput.value;
+            setStatus(linked.length
+                ? ('Created project ' + createdName + '. Next Generate will read ' + linked.length + ' linked project(s) until this project has memory of its own.')
+                : ('Created project ' + createdName + '.'));
         } catch (err) {
             setStatus('Could not create project: ' + (err && err.message ? err.message : err));
         }
@@ -194,6 +251,15 @@ function renderMemory(body) {
             goal.textContent = project.description;
             row.appendChild(goal);
         }
+        const linked = project.linked || [];
+        if (linked.length) {
+            const linkedNote = document.createElement('div');
+            linkedNote.className = 'metrics';
+            linkedNote.textContent = 'Linked: ' + linked.join(', ') + (project.link_read_pending
+                ? '. Next Generate reads them until this project has memory of its own.'
+                : '. Own memory exists, so they are not inserted again. recall_linked can fetch a debugging detail.');
+            row.appendChild(linkedNote);
+        }
         list.appendChild(row);
     }
     view.appendChild(list);
@@ -227,13 +293,27 @@ function renderMemory(body) {
     };
     edit.appendChild(save);
     notes.appendChild(edit);
+    const selectedLinks = selected.linked || [];
+    if (selectedLinks.length) {
+        const linkedTitle = document.createElement('h4');
+        linkedTitle.textContent = 'Linked projects';
+        notes.appendChild(linkedTitle);
+        const linkedBody = document.createElement('p');
+        linkedBody.className = 'docs-copy';
+        linkedBody.textContent = selectedLinks.join(', ') + (selected.link_read_pending
+            ? '. Next Generate reads their current memory until this project has a memory entry of its own. The model decides what is relevant and writes this project\'s own layers.'
+            : '. This project has its own memory, so linked projects are not inserted again. recall_linked can fetch one for a specific debugging detail.');
+        notes.appendChild(linkedBody);
+    }
 
     const hot = document.createElement('h4');
     hot.textContent = 'Hot';
     notes.appendChild(hot);
     const hotHint = document.createElement('p');
     hotHint.className = 'docs-copy';
-    hotHint.textContent = 'Inserted once, beside the system prompt, at the next session start. The warm keys line carries the references to the warm thoughts below. It is not rewritten during the run.';
+    hotHint.textContent = selected.link_read_pending
+        ? 'Inserted once, beside the system prompt, at the next session start. This project has no memory entries yet, so the block also includes linked projects as reference data. That section is omitted once any memory entry exists. It is not rewritten during the run.'
+        : 'Inserted once, beside the system prompt, at the next session start. The warm keys line carries the references to the warm thoughts below. It is not rewritten during the run.';
     notes.appendChild(hotHint);
     const hotBody = document.createElement('pre');
     hotBody.className = 'memory-block';

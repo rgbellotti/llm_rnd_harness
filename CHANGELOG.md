@@ -8,6 +8,13 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ### Added
 
+- Project creation can link up to 8 earlier projects from a checklist.
+  The next Generate reads their current HOT/WARM/COLD state as reference
+  data only while the new project has no memory entries of its own. The
+  model records this project's own layers from what is relevant. After
+  the first entry, Generate is a normal project. `recall_linked` can
+  still read one linked project for a specific debugging detail.
+
 - The **history** tab now loads 20 session summaries per page with
   First / Previous / Next / Last controls, a page-range summary, and the
   total recorded count. Returning from an open session keeps the current

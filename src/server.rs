@@ -194,7 +194,15 @@ pub(crate) async fn generate_handler(
         if start_rx.await.is_err() {
             return;
         }
-        run_tool_loop(loop_state, run_id_owned, prompt, uploaded, context_limit, tx).await;
+        run_tool_loop(
+            loop_state,
+            run_id_owned,
+            prompt,
+            uploaded,
+            context_limit,
+            tx,
+        )
+        .await;
         cleanup_state.runs.lock().await.remove(&cleanup_id);
     });
     {
@@ -800,7 +808,6 @@ struct ConfigResponse {
     memory_projects: Vec<crate::memory::ProjectInfo>,
 }
 
-
 fn memory_busy(state: &AppState) -> Result<(), String> {
     if state.semaphore.available_permits() == 0 {
         return Err("A run is in flight — change project memory when it finishes.".to_string());
@@ -834,6 +841,10 @@ pub(crate) struct MemoryNameRequest {
     name: String,
     #[serde(default)]
     description: String,
+    /// Earlier projects to link, chosen at creation. Ignored by description
+    /// and delete. Empty keeps a project with no links.
+    #[serde(default)]
+    linked: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -850,7 +861,7 @@ pub(crate) async fn memory_create_handler(
     }
     if let Err(message) = state
         .memory
-        .create_project(&payload.name, &payload.description)
+        .create_project(&payload.name, &payload.description, &payload.linked)
         .await
     {
         return (StatusCode::BAD_REQUEST, message).into_response();
@@ -887,7 +898,11 @@ pub(crate) async fn memory_select_handler(
     if let Err(message) = memory_busy(&state) {
         return (StatusCode::CONFLICT, message).into_response();
     }
-    let name = payload.name.as_deref().map(str::trim).filter(|name| !name.is_empty());
+    let name = payload
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
     if let Err(message) = state.memory.select(name).await {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
@@ -1008,7 +1023,11 @@ const WORKSPACE_MAX_ENTRIES: usize = 400;
 /// error: a permission problem on one folder must not sink the pane.
 /// `budget` is shared across the whole walk; when it runs out the walk
 /// stops and the caller marks the listing truncated.
-fn walk_workspace(dir: &std::path::Path, depth: usize, budget: &mut usize) -> (Vec<WorkspaceEntry>, bool) {
+fn walk_workspace(
+    dir: &std::path::Path,
+    depth: usize,
+    budget: &mut usize,
+) -> (Vec<WorkspaceEntry>, bool) {
     let Ok(read) = std::fs::read_dir(dir) else {
         return (Vec::new(), false);
     };
@@ -1029,11 +1048,13 @@ fn walk_workspace(dir: &std::path::Path, depth: usize, budget: &mut usize) -> (V
     // as a fan-out under its name.
     if depth == 1 {
         found.sort_by(|a, b| {
-            a.1.cmp(&b.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            a.1.cmp(&b.1)
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
         });
     } else {
         found.sort_by(|a, b| {
-            b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
         });
     }
     let mut out = Vec::new();
@@ -1081,7 +1102,6 @@ pub(crate) async fn workspace_handler() -> Json<WorkspaceListing> {
     });
     Json(listing)
 }
-
 
 pub(crate) async fn config_handler(State(state): State<AppState>) -> impl IntoResponse {
     // Reads the live registry — always exactly what the model gets.
@@ -1463,7 +1483,11 @@ pub(crate) async fn decision_model_handler(
 ) -> impl IntoResponse {
     let model = payload.model.trim().to_string();
     if !crate::models::decision_model_is_selectable(&state.ollama, &model).await {
-        return (StatusCode::BAD_REQUEST, format!("Unknown decision model: {model}")).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Unknown decision model: {model}"),
+        )
+            .into_response();
     }
     if crate::models::store_decision_model(model.clone()).is_err() {
         return (
@@ -1651,7 +1675,9 @@ pub(crate) async fn test_tool_handler(
     let preview = if execution.exit_code == Some(0) && !execution.stdout.trim().is_empty() {
         execution.stdout.clone()
     } else if !execution.stderr.trim().is_empty() {
-        format!("{}\n{}", execution.stdout, execution.stderr).trim().to_string()
+        format!("{}\n{}", execution.stdout, execution.stderr)
+            .trim()
+            .to_string()
     } else {
         execution.stdout.clone()
     };
@@ -1684,7 +1710,6 @@ pub(crate) struct TestToolResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
-
 
 #[cfg(test)]
 #[test]
@@ -1865,7 +1890,10 @@ mod interaction_tests {
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(state.stop_next.lock().await.is_some(), "next-run slot armed");
+        assert!(
+            state.stop_next.lock().await.is_some(),
+            "next-run slot armed"
+        );
     }
 
     #[tokio::test]
@@ -1911,13 +1939,17 @@ mod interaction_tests {
             image_region: None,
             image_crop: None,
         };
-        let response = approve_handler(State(state.clone()), approve_body(request("approve", None)))
-            .await
-            .into_response();
+        let response =
+            approve_handler(State(state.clone()), approve_body(request("approve", None)))
+                .await
+                .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let response = approve_handler(State(state.clone()), approve_body(request("answer", Some(vec![]))))
-            .await
-            .into_response();
+        let response = approve_handler(
+            State(state.clone()),
+            approve_body(request("answer", Some(vec![]))),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(state.pending.lock().await.contains_key("run:1:0"));
         let response = approve_handler(
@@ -1989,11 +2021,7 @@ mod interaction_tests {
         let pending = PendingApproval::new(sender, None, None);
         let region_slot = std::sync::Arc::clone(&pending.image_region);
         let crop_slot = std::sync::Arc::clone(&pending.image_crop);
-        state
-            .pending
-            .lock()
-            .await
-            .insert("run:1:0".into(), pending);
+        state.pending.lock().await.insert("run:1:0".into(), pending);
         let response = approve_handler(
             State(state.clone()),
             approve_body(ApproveRequest {
@@ -2030,11 +2058,7 @@ mod interaction_tests {
         let pending = PendingApproval::new(sender, None, None);
         let region_slot = std::sync::Arc::clone(&pending.image_region);
         let crop_slot = std::sync::Arc::clone(&pending.image_crop);
-        state
-            .pending
-            .lock()
-            .await
-            .insert("run:2:0".into(), pending);
+        state.pending.lock().await.insert("run:2:0".into(), pending);
         let response = approve_handler(
             State(state.clone()),
             approve_body(ApproveRequest {
@@ -2057,7 +2081,10 @@ mod interaction_tests {
         .await
         .into_response();
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(region_slot.lock().unwrap().is_none(), "degenerate region dropped");
+        assert!(
+            region_slot.lock().unwrap().is_none(),
+            "degenerate region dropped"
+        );
         assert!(!*crop_slot.lock().unwrap(), "no region means no crop flag");
     }
     #[tokio::test]
@@ -2119,9 +2146,12 @@ mod interaction_tests {
         }
         // The execute decision returns the request itself for the loop.
         {
-            let response = approve_handler(State(state.clone()), approve_body(request("web_execute", "")))
-                .await
-                .into_response();
+            let response = approve_handler(
+                State(state.clone()),
+                approve_body(request("web_execute", "")),
+            )
+            .await
+            .into_response();
             assert_eq!(response.status(), StatusCode::OK);
             match receiver.await.unwrap() {
                 ApprovalDecision::ReviewExecute(crate::config::ReviewRequest::Web(execute)) => {
@@ -2476,9 +2506,10 @@ mod interaction_tests {
             image_region: None,
             image_crop: None,
         };
-        let response = approve_handler(State(state.clone()), approve_body(request("  ", "because")))
-            .await
-            .into_response();
+        let response =
+            approve_handler(State(state.clone()), approve_body(request("  ", "because")))
+                .await
+                .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(state.pending.lock().await.contains_key("run:9:2"));
         let response = approve_handler(
@@ -2577,10 +2608,13 @@ mod interaction_tests {
         };
         for action in ["web_result", "approve", "web_execute"] {
             assert_eq!(
-                approve_handler(State(state.clone()), approve_body(request("cmd:1:0", action, "  ")))
-                    .await
-                    .into_response()
-                    .status(),
+                approve_handler(
+                    State(state.clone()),
+                    approve_body(request("cmd:1:0", action, "  "))
+                )
+                .await
+                .into_response()
+                .status(),
                 StatusCode::BAD_REQUEST,
                 "{action}"
             );
@@ -2757,7 +2791,9 @@ mod interaction_tests {
         // A cap returns the same head as the full list.
         let response = history_list_handler(
             State(state.clone()),
-            axum::extract::Query(HistoryListQuery { limit: Some("1".into()) }),
+            axum::extract::Query(HistoryListQuery {
+                limit: Some("1".into()),
+            }),
         )
         .await
         .into_response();
@@ -2768,7 +2804,9 @@ mod interaction_tests {
         // A non-integer limit is refused and names the caller's value.
         let response = history_list_handler(
             State(state.clone()),
-            axum::extract::Query(HistoryListQuery { limit: Some("abc".into()) }),
+            axum::extract::Query(HistoryListQuery {
+                limit: Some("abc".into()),
+            }),
         )
         .await
         .into_response();
@@ -2786,7 +2824,15 @@ mod interaction_tests {
         for i in 0..25 {
             state
                 .history
-                .create_run(&format!("run-{i:02}"), "title", "model", "prompt", &[], &[], "tag")
+                .create_run(
+                    &format!("run-{i:02}"),
+                    "title",
+                    "model",
+                    "prompt",
+                    &[],
+                    &[],
+                    "tag",
+                )
                 .await;
         }
         let response = history_page_handler(
@@ -2902,7 +2948,10 @@ mod interaction_tests {
         // The preview carries the run's own data: the query the caller
         // sent appears in the capture.
         assert!(
-            body["preview"].as_str().unwrap_or("").contains("probe query"),
+            body["preview"]
+                .as_str()
+                .unwrap_or("")
+                .contains("probe query"),
             "{body}"
         );
         // The raw window is the machine-shaped capture, parseable as JSON.

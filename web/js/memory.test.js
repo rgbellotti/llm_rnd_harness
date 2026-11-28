@@ -93,3 +93,36 @@ const values = rule('.memory-cold-note dd');
 assert.ok(values.includes('width: 100%;'), 'Cold values use the full card width');
 assert.ok(values.includes('white-space: pre-wrap;'), 'Cold values retain line breaks');
 assert.ok(values.includes('overflow-wrap: anywhere;'), 'long unbroken values wrap only when needed');
+
+sandbox.renderMemory({
+    recording: true,
+    projects: [
+        { name: 'older', description: 'past', linked: [], link_read_pending: false },
+        { name: 'fresh', description: 'new', linked: ['older'], link_read_pending: true },
+    ],
+    selected: 'fresh',
+    view: {
+        name: 'fresh',
+        description: 'new',
+        injected: 'hot fixture',
+        warm: {},
+        notes: [],
+        linked: ['older'],
+        link_read_pending: true,
+    },
+});
+const linkView = document.getElementById('memoryView');
+const checks = byClass(linkView, 'memory-link-check');
+assert.deepEqual(checks.map(box => box.value), ['older', 'fresh'], 'creation checklist lists saved projects');
+checks[0].checked = true;
+const linkField = byClass(linkView, 'memory-links')[0];
+assert.equal(sandbox.checkedLinkNames(linkField).join(','), 'older');
+const linkedNotes = descendants(linkView, child =>
+    typeof child.textContent === 'string' && child.textContent.indexOf('Linked: older') === 0
+);
+assert.equal(linkedNotes.length, 1, 'project row shows the link');
+assert.ok(linkedNotes[0].textContent.includes('memory of its own'));
+const detail = descendants(linkView, child =>
+    typeof child.textContent === 'string' && child.textContent.indexOf('older. Next Generate reads') === 0
+);
+assert.equal(detail.length, 1, 'selected project explains the first-read rule');

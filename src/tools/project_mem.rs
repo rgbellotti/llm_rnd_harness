@@ -23,12 +23,16 @@ pub(crate) fn tool_info() -> ollama_rs::generation::tools::ToolInfo {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["recall", "set_hot", "warm_put", "note_put"],
-                        "description": "recall reads the selected project. set_hot replaces the short awareness text. warm_put sets or deletes one warm key. note_put sets or deletes one cold note."
+                        "enum": ["recall", "recall_linked", "set_hot", "warm_put", "note_put"],
+                        "description": "recall reads the selected project. recall_linked reads one project linked at creation, for a specific debugging detail; it does not switch projects. set_hot replaces the short awareness text. warm_put sets or deletes one warm key. note_put sets or deletes one cold note."
                     },
                     "key": {
                         "type": "string",
-                        "description": "warm_put: short thought name. note_put: note title. Not used by recall or set_hot."
+                        "description": "warm_put: short thought name. note_put: note title. Not used by recall, recall_linked, or set_hot."
+                    },
+                    "project": {
+                        "type": "string",
+                        "description": "recall_linked only. Name of a project linked at creation. Cannot read an unlinked project and does not change the selected project."
                     },
                     "body": {
                         "type": "string",
@@ -40,7 +44,7 @@ pub(crate) fn tool_info() -> ollama_rs::generation::tools::ToolInfo {
                     },
                     "query": {
                         "type": "string",
-                        "description": "recall only. Case-insensitive substring filter over warm keys/values and cold titles/bodies/tags. Omit to read the current set."
+                        "description": "recall and recall_linked. Case-insensitive substring filter over warm keys/values and cold titles/bodies/tags. Omit to read the current set."
                     }
                 },
                 "required": ["action"],
@@ -70,11 +74,17 @@ fn parse(args: &Value) -> Result<MemoryAction, String> {
     let key = string_field(args, "key");
     let body = string_field(args, "body");
     let tags = string_field(args, "tags");
+    let project = string_field(args, "project");
     let query = string_field(args, "query");
+    let query = if query.is_empty() { None } else { Some(query) };
     match action {
-        "recall" => Ok(MemoryAction::Recall {
-            query: if query.is_empty() { None } else { Some(query) },
-        }),
+        "recall" => Ok(MemoryAction::Recall { query }),
+        "recall_linked" => {
+            if project.trim().is_empty() {
+                return Err("recall_linked requires project (the linked project name).".to_string());
+            }
+            Ok(MemoryAction::RecallLinked { project, query })
+        }
         "set_hot" => Ok(MemoryAction::SetHot { body }),
         "warm_put" => {
             if key.is_empty() {
@@ -88,9 +98,12 @@ fn parse(args: &Value) -> Result<MemoryAction, String> {
             }
             Ok(MemoryAction::NotePut { key, body, tags })
         }
-        "" => Err("action is required. Use recall, set_hot, warm_put, or note_put.".to_string()),
+        "" => Err(
+            "action is required. Use recall, recall_linked, set_hot, warm_put, or note_put."
+                .to_string(),
+        ),
         other => Err(format!(
-            "Unknown action \"{other}\". Use recall, set_hot, warm_put, or note_put."
+            "Unknown action \"{other}\". Use recall, recall_linked, set_hot, warm_put, or note_put."
         )),
     }
 }
@@ -111,13 +124,21 @@ mod tests {
         let error = parse(&serde_json::json!({"action": "drop_table"})).unwrap_err();
         assert!(error.contains("Unknown action"), "{error}");
         assert!(parse(&serde_json::json!({"action": "warm_put"})).is_err());
+        assert!(parse(&serde_json::json!({"action": "recall_linked"})).is_err());
+        assert!(
+            parse(&serde_json::json!({
+                "action": "recall_linked",
+                "project": "older"
+            }))
+            .is_ok()
+        );
     }
 
     #[tokio::test]
     async fn a_call_uses_the_selected_project_only() {
         let memory = MemoryDb::open(":memory:");
         memory
-            .create_project("image editor", "terminal editor")
+            .create_project("image editor", "terminal editor", &[])
             .await
             .unwrap();
         memory.select(Some("image editor")).await.unwrap();
