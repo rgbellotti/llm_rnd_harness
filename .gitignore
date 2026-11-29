@@ -3,6 +3,9 @@ target/
 
 # Local tool-run scratch: logs, fetched pages, FBX/GLB, and experiment output.
 /work_directory/
+/rpg_game/
+/tools
+
 
 # Resume pointer for a local Grok session. Not harness source.
 /grok_session
