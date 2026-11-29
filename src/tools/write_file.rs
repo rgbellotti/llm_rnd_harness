@@ -164,7 +164,8 @@ impl WriteFileRequest {
     /// only — the write is of `after`, unchanged. A new file previews as
     /// the proposed text itself (`content`), since there is no
     /// before-state to diff against; edits and replacements preview as a
-    /// line diff.
+    /// line diff. Past the preview cap the dialog gets an excerpt instead,
+    /// and approving still writes the complete file.
     pub fn preview(&self) -> FileDiffView {
         let shown = crate::diff::visible(&self.display_path);
         let resolved_note = crate::diff::visible(&self.resolved.display().to_string());
@@ -174,24 +175,23 @@ impl WriteFileRequest {
             format!(" (resolves to {resolved_note})")
         };
         let before = self.before.as_deref().unwrap_or("");
+        // Past the preview cap the full line diff is not computed: that
+        // diff runs on the async tool loop. The dialog still shows an
+        // excerpt so the file is not a blank note. Approving writes
+        // `after`, not the excerpt.
+        if let Some(limit) = crate::diff::diff_limit_note(before, &self.after) {
+            return self.excerpt_preview(&shown, &tail, &limit);
+        }
         let mut diff: Option<TextDiffView> = None;
         let mut content: Option<String> = None;
         let note = match (self.before.is_some(), self.mode) {
             (false, _) => {
                 // A new file has no before-state: an all-insert diff would
                 // be noise. The preview is the proposed text itself.
-                if self.after.len() > crate::diff::MAX_DIFF_BYTES {
-                    format!(
-                        "New file {shown}{tail} is {} bytes, above the {} byte preview cap. No content preview. The call has not run.",
-                        self.after.len(),
-                        crate::diff::MAX_DIFF_BYTES
-                    )
-                } else {
-                    content = Some(self.after.clone());
-                    format!(
-                        "New file {shown}{tail}. The text below is the text this call would write. The call has not run."
-                    )
-                }
+                content = Some(self.after.clone());
+                format!(
+                    "New file {shown}{tail}. The text below is the text this call would write. The call has not run."
+                )
             }
             (true, "edit") => {
                 diff = Some(diff_text(before, &self.after));
@@ -248,15 +248,16 @@ impl WriteFileRequest {
             };
         }
         let added = self.after.lines().count();
-        let (added_n, removed_n) = match &self.before {
-            None => (added, 0),
-            Some(before) => {
-                let diff = diff_text(before, &self.after);
-                (diff.added as usize, diff.removed as usize)
-            }
-        };
         let ok = true;
-        let text = if self.mode == "edit" {
+        let text = if let Some(before) = &self.before
+            && let Some(limit) = crate::diff::diff_limit_note(before, &self.after)
+        {
+            // A skipped diff used to report +0 -0. That is not a change
+            // count: the line diff was not computed. Sizes are cheap and
+            // do not claim the texts were identical.
+            self.uncompared_result(before, added, &limit)
+        } else if self.mode == "edit" {
+            let (added_n, removed_n) = self.line_delta();
             format!(
                 "Edited {}: {} replacements, +{} -{} lines.",
                 self.display_path, self.replacements, added_n, removed_n
@@ -269,6 +270,7 @@ impl WriteFileRequest {
                 added
             )
         } else {
+            let (added_n, removed_n) = self.line_delta();
             format!(
                 "Replaced {} ({} bytes, +{} -{} lines).",
                 self.display_path,
@@ -278,6 +280,68 @@ impl WriteFileRequest {
             )
         };
         WriteOutcome { ok, text }
+    }
+
+    fn line_delta(&self) -> (usize, usize) {
+        match &self.before {
+            None => (self.after.lines().count(), 0),
+            Some(before) => {
+                let diff = diff_text(before, &self.after);
+                (diff.added as usize, diff.removed as usize)
+            }
+        }
+    }
+
+    fn uncompared_result(&self, before: &str, after_lines: usize, limit: &str) -> String {
+        let before_lines = before.lines().count();
+        if self.mode == "edit" {
+            format!(
+                "Edited {}: {} replacements applied. The file is now {} bytes and {} lines (was {} bytes and {} lines). A line diff was not computed ({limit}). The replacements were applied.",
+                self.display_path,
+                self.replacements,
+                self.after.len(),
+                after_lines,
+                before.len(),
+                before_lines
+            )
+        } else {
+            format!(
+                "Replaced {}. The file is now {} bytes and {} lines (was {} bytes and {} lines). A line diff was not computed ({limit}). The new text was written.",
+                self.display_path,
+                self.after.len(),
+                after_lines,
+                before.len(),
+                before_lines
+            )
+        }
+    }
+
+    fn excerpt_preview(&self, shown: &str, tail: &str, limit: &str) -> FileDiffView {
+        let before = self.before.as_deref().unwrap_or("");
+        let kind = if self.before.is_none() {
+            "New file"
+        } else if self.mode == "edit" {
+            "Edit"
+        } else {
+            "Replace"
+        };
+        let pairs = if self.mode == "edit" {
+            format!(" {} search/replacements.", self.replacements)
+        } else {
+            String::new()
+        };
+        let note = format!(
+            "{kind} {shown}{tail}.{pairs} The file is {} bytes and {} lines, {limit}, so the full line diff was not computed. Approving writes the complete file, not only the excerpt below. The call has not run.",
+            self.after.len(),
+            self.after.lines().count()
+        );
+        FileDiffView {
+            path: shown.to_string(),
+            mode: "write",
+            note,
+            diff: None,
+            content: Some(crate::diff::text_excerpt(before, &self.after)),
+        }
     }
 }
 
@@ -484,6 +548,7 @@ mod tests {
         let outcome = req.execute();
         assert!(outcome.ok, "{}", outcome.text);
         assert!(outcome.text.contains("a.py"), "{}", outcome.text);
+        assert!(outcome.text.contains("+1 -1"), "{}", outcome.text);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "line one\nline THREE\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -572,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn an_over_cap_new_file_previews_with_no_content() {
+    fn an_over_cap_new_file_previews_an_excerpt_and_writes_every_byte() {
         let dir = temp_dir("cap");
         let target = dir.join("big.rs");
         let content = "x".repeat(crate::diff::MAX_DIFF_BYTES + 1);
@@ -581,11 +646,57 @@ mod tests {
             serde_json::json!({"mode": "write", "content": content}),
         );
         let preview = req.preview();
-        // Above the preview cap: neither a diff nor a content block —
-        // the note says why, and nothing has run.
+        // Above the preview cap: an excerpt, not the complete file, and
+        // nothing has run. Approving still writes every byte.
         assert!(preview.diff.is_none());
-        assert!(preview.content.is_none());
-        assert!(preview.note.contains("preview cap"), "{}", preview.note);
+        let excerpt = preview.content.expect("excerpt");
+        assert!(excerpt.len() < content.len(), "{excerpt}");
+        assert!(excerpt.contains('x'), "{excerpt}");
+        assert!(preview.note.contains("excerpt"), "{}", preview.note);
+        assert!(preview.note.contains("complete file"), "{}", preview.note);
+        assert!(preview.note.contains("has not run"), "{}", preview.note);
+        let outcome = req.execute();
+        assert!(outcome.ok, "{}", outcome.text);
+        assert!(!outcome.text.contains("+0"), "{}", outcome.text);
+        assert_eq!(std::fs::read(&target).unwrap(), content.as_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_over_line_cap_edit_writes_the_file_and_does_not_report_zero_lines() {
+        let dir = temp_dir("lines");
+        let target = dir.join("long.rs");
+        let mut body = String::new();
+        for i in 0..crate::diff::MAX_DIFF_LINES + 1 {
+            body.push_str(&format!("line {i}\n"));
+        }
+        std::fs::write(&target, &body).unwrap();
+        let req = request(
+            target.to_str().unwrap(),
+            serde_json::json!({
+                "mode": "edit",
+                "edits": [{"search": "line 2000", "replace": "line 2000 changed"}]
+            }),
+        );
+        let preview = req.preview();
+        assert!(preview.diff.is_none());
+        let excerpt = preview.content.expect("excerpt");
+        assert!(excerpt.contains("line 2000 changed"), "{excerpt}");
+        assert!(excerpt.contains("omitted"), "{excerpt}");
+        assert!(!excerpt.contains("line 100\n"), "{excerpt}");
+        assert!(excerpt.len() < body.len());
+        assert!(preview.note.contains("complete file"), "{}", preview.note);
+        assert!(preview.note.contains("has not run"), "{}", preview.note);
+        let outcome = req.execute();
+        assert!(outcome.ok, "{}", outcome.text);
+        assert!(outcome.text.contains("1 replacements applied"), "{}", outcome.text);
+        assert!(outcome.text.contains("line diff was not computed"), "{}", outcome.text);
+        assert!(!outcome.text.contains("+0"), "{}", outcome.text);
+        assert!(!outcome.text.contains("-0"), "{}", outcome.text);
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains("line 2000 changed"), "{written}");
+        assert_eq!(written.lines().count(), crate::diff::MAX_DIFF_LINES + 1);
+        assert!(!written.contains("lines omitted"), "the excerpt must not be what lands on disk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

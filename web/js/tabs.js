@@ -530,22 +530,6 @@ function renderConfig() {
         + '. A run in flight keeps the set it started with.';
     head.appendChild(hint);
     renderToolMenu(head, c);
-    const busy = runningSid !== null;
-    const reviewRow = document.createElement('label');
-    reviewRow.className = 'metrics config-check';
-    const reviewBox = document.createElement('input');
-    reviewBox.type = 'checkbox';
-    reviewBox.className = 'tool-toggle';
-    reviewBox.id = 'review-run-cmd';
-    reviewBox.checked = !!c.review_run_cmd;
-    reviewBox.disabled = busy;
-    reviewBox.title = busy
-        ? 'A run is in flight — flip after it completes'
-        : 'Review shell output before the model sees it';
-    reviewBox.onchange = () => toggleRunCmdReview(reviewBox.checked);
-    reviewRow.appendChild(reviewBox);
-    reviewRow.appendChild(document.createTextNode(' Review run_cmd output'));
-    head.appendChild(reviewRow);
     // Browser editing preference. It is not part of the run's tool
     // registration, so a run in flight does not lock the checkbox.
     const vimRow = document.createElement('label');
@@ -1274,24 +1258,6 @@ function repaintRegistration() {
     const configOpen = typeof configActive === 'undefined' || configActive || !toolsOpen;
     if (toolsOpen) renderTools();
     if (configOpen) renderConfig();
-}
-async function toggleRunCmdReview(enabled) {
-    const c = cachedConfig;
-    if (!c) return;
-    try {
-        const res = await apiFetch('/run-cmd-review', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: !!enabled })
-        });
-        if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
-        const body = await res.json();
-        cachedConfig = Object.assign({}, cachedConfig, { review_run_cmd: body.review_run_cmd });
-        renderConfig();
-    } catch (e) {
-        setStatus('Command review setting failed: ' + e.message);
-        renderConfig();
-    }
 }
 function policyFromConfig(c) {
     if (!c) return null;

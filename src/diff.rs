@@ -16,7 +16,13 @@ use std::path::{Path, PathBuf};
 /// a one-line note. The same cap bounds a file read.
 pub(crate) const MAX_DIFF_BYTES: usize = 256 * 1024;
 /// Largest line count, per side, that is diffed.
-const MAX_DIFF_LINES: usize = 4_000;
+///
+/// `similar` runs on the async tool loop: the approval preview is not
+/// moved to a blocking thread. A Myers diff of a much larger file can
+/// stall that runtime, so this cap stays. A write is not refused here.
+/// `write_file` still writes past the cap and reports sizes instead of
+/// a line count it did not compute.
+pub(crate) const MAX_DIFF_LINES: usize = 4_000;
 /// Unchanged lines kept on each side of a change.
 const CONTEXT_LINES: usize = 3;
 /// Lines sent to the page after context is collapsed.
@@ -227,6 +233,162 @@ fn size_note(before: &str, after: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// Why a full line diff was not computed. `None` when the texts are
+/// equal or small enough to diff. Equality wins, so an unchanged file
+/// is not described as too large.
+pub(crate) fn diff_limit_note(before: &str, after: &str) -> Option<String> {
+    let before = normalize_newlines(before);
+    let after = normalize_newlines(after);
+    if before == after {
+        return None;
+    }
+    if before.len() > MAX_DIFF_BYTES || after.len() > MAX_DIFF_BYTES {
+        return Some(format!("above {MAX_DIFF_BYTES} bytes"));
+    }
+    if line_count(&before) > MAX_DIFF_LINES || line_count(&after) > MAX_DIFF_LINES {
+        return Some(format!("above {MAX_DIFF_LINES} lines"));
+    }
+    None
+}
+
+/// Lines of context kept around a local change in an excerpt.
+const EXCERPT_WINDOW: usize = 8;
+/// Start and end kept when the change spans most of the file.
+const EXCERPT_HEAD: usize = 24;
+const EXCERPT_TAIL: usize = 12;
+/// A wider changed region is shown as start plus end, not line by line.
+const EXCERPT_MAX_SPAN: usize = 40;
+/// Opening lines kept so a mid-file change still shows what the file is.
+const EXCERPT_START: usize = 3;
+const EXCERPT_LINE_CHARS: usize = 240;
+const EXCERPT_MAX_BYTES: usize = 8 * 1024;
+
+/// A bounded excerpt of `after` for the approval dialog. A local change
+/// shows the lines around it. A change that covers the file shows the
+/// start and the end. This is not the text that will be written.
+pub(crate) fn text_excerpt(before: &str, after: &str) -> String {
+    let after = normalize_newlines(after);
+    let before = normalize_newlines(before);
+    let lines = display_lines(&after);
+    if lines.is_empty() {
+        return "(the file would be empty)\n".to_string();
+    }
+    let total = lines.len();
+    let (first, last) = change_lines(&before, &after, total);
+    let span = last.saturating_sub(first).saturating_add(1);
+    let mut out = String::new();
+    if span > EXCERPT_MAX_SPAN {
+        let head = EXCERPT_HEAD.min(total);
+        push_section(&mut out, &lines, 0, head, total);
+        if total > head + EXCERPT_TAIL {
+            out.push_str(&format!("\u{2026} {} lines omitted \u{2026}\n", total - head - EXCERPT_TAIL));
+            push_section(&mut out, &lines, total - EXCERPT_TAIL, total, total);
+        }
+    } else {
+        let start = first.saturating_sub(EXCERPT_WINDOW);
+        let end = (last + EXCERPT_WINDOW + 1).min(total);
+        if start > 0 {
+            let sample = EXCERPT_START.min(start);
+            push_section(&mut out, &lines, 0, sample, total);
+            out.push_str(&format!("\u{2026} {} lines omitted \u{2026}\n", start - sample));
+        }
+        push_section(&mut out, &lines, start, end, total);
+        if end < total {
+            out.push_str(&format!("\u{2026} {} lines omitted \u{2026}\n", total - end));
+        }
+    }
+    cap_excerpt(out)
+}
+
+fn display_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+}
+
+fn change_lines(before: &str, after: &str, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let prefix = common_prefix(before.as_bytes(), after.as_bytes());
+    let suffix = common_suffix(&before.as_bytes()[prefix..], &after.as_bytes()[prefix..]);
+    let change_end = after.len().saturating_sub(suffix);
+    if prefix >= change_end {
+        let line = line_index(after, after.len().saturating_sub(1));
+        let line = line.min(total - 1);
+        return (line, line);
+    }
+    let start_line = line_index(after, prefix).min(total - 1);
+    let end_byte = change_end.saturating_sub(1);
+    let end_line = line_index(after, end_byte).min(total - 1).max(start_line);
+    (start_line, end_line)
+}
+
+fn line_index(text: &str, byte: usize) -> usize {
+    let byte = byte.min(text.len());
+    text.as_bytes()[..byte].iter().filter(|b| **b == b'\n').count()
+}
+
+fn common_prefix(left: &[u8], right: &[u8]) -> usize {
+    left.iter()
+        .zip(right.iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+fn common_suffix(left: &[u8], right: &[u8]) -> usize {
+    left.iter()
+        .rev()
+        .zip(right.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+fn push_section(out: &mut String, lines: &[&str], start: usize, end: usize, total: usize) {
+    if start >= end || start >= lines.len() {
+        return;
+    }
+    let end = end.min(lines.len());
+    out.push_str(&format!("--- lines {}-{end} of {total} ---\n", start + 1));
+    for line in &lines[start..end] {
+        out.push_str(&trim_excerpt_line(line));
+        out.push('\n');
+    }
+}
+
+fn trim_excerpt_line(line: &str) -> String {
+    let mut end = 0;
+    for (index, ch) in line.char_indices() {
+        if index >= EXCERPT_LINE_CHARS {
+            break;
+        }
+        end = index + ch.len_utf8();
+    }
+    if end < line.len() {
+        format!("{}\u{2026}", &line[..end])
+    } else {
+        line.to_string()
+    }
+}
+
+fn cap_excerpt(mut text: String) -> String {
+    if text.len() <= EXCERPT_MAX_BYTES {
+        return text;
+    }
+    let mut end = EXCERPT_MAX_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("\n\u{2026} excerpt cut \u{2026}\n");
+    text
 }
 
 fn line_ops(before: &str, after: &str) -> Vec<RawLine> {
@@ -1191,6 +1353,23 @@ mod diff_tests {
         assert!(view.note.unwrap().contains("Too large to diff"));
         let clip = edit_clip("short", &huge).unwrap();
         assert_eq!(clip.summary, "too large to diff");
+    }
+
+    #[test]
+    fn an_oversized_change_excerpt_shows_the_edit_and_not_the_whole_file() {
+        let mut before = String::new();
+        for i in 0..MAX_DIFF_LINES + 1 {
+            before.push_str(&format!("line {i}\n"));
+        }
+        let after = before.replace("line 2000", "line 2000 changed");
+        let note = diff_limit_note(&before, &after).unwrap();
+        assert!(note.contains("lines"), "{note}");
+        assert!(diff_limit_note(&before, &before).is_none());
+        let excerpt = text_excerpt(&before, &after);
+        assert!(excerpt.contains("line 2000 changed"), "{excerpt}");
+        assert!(excerpt.contains("omitted"), "{excerpt}");
+        assert!(!excerpt.contains("line 100\n"), "{excerpt}");
+        assert!(excerpt.len() < before.len());
     }
 
     #[test]

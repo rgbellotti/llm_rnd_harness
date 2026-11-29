@@ -58,6 +58,11 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ### Fixed
 
+- A `write_file` edit above the preview cap no longer reports `+0 -0`
+  lines. The write still lands. The approval dialog shows an excerpt of
+  the change, and the tool result reports byte and line sizes instead of
+  a line diff that was not computed.
+
 - Pressing Shift during Vim Visual mode no longer cancels the selection,
   so shifted `$` and `G` motions extend it to the line or text end.
 
