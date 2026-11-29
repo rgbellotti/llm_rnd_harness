@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64},
+        atomic::AtomicU64,
     },
     time::Duration,
 };
@@ -17,7 +17,6 @@ use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
 
 use crate::{history::HistoryDb, memory::MemoryDb, tools::registry::CustomToolSpec};
 
-pub(crate) const REVIEW_RUN_CMD_DEFAULT: bool = true;
 #[derive(Debug)]
 pub(crate) enum ApprovalDecision {
     /// Run the tool. `command_timeout` is the person's limit for this
@@ -163,10 +162,6 @@ pub(crate) struct AppState {
     /// Project memory (SQLCipher, same passphrase as history). Unavailable
     /// memory does not refuse runs; the tool and the memory tab report it.
     pub(crate) memory: MemoryDb,
-    /// When true, `run_cmd` output opens a review dialog before the model
-    /// sees it. Each launch starts on ([`REVIEW_RUN_CMD_DEFAULT`]). A run
-    /// reads this once at start.
-    pub(crate) review_run_cmd: Arc<AtomicBool>,
     /// Where the tool policy (enabled tools and the two approval sets)
     /// persists across launches. `None` disables persistence (tests).
     /// `main` sets the user config file so selections survive restarts

@@ -229,7 +229,7 @@ mod config_tests {
     use super::*;
     use std::{
         collections::HashMap,
-        sync::{Arc, atomic::{AtomicBool, AtomicU64}},
+        sync::{Arc, atomic::AtomicU64},
     };
     use tokio::sync::{Mutex, Semaphore};
 
@@ -250,7 +250,6 @@ mod config_tests {
             stop_next: Arc::new(Mutex::new(None)),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: Arc::new(AtomicBool::new(false)),
             tool_policy_path: None,
         }
     }

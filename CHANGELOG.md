@@ -32,6 +32,10 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ### Changed
 
+- The config view no longer has **Review run_cmd output**. That checkbox
+  duplicated the `run_cmd` **Tool Outputs** menu. Approve only still opens
+  the output dialog; Allow all still submits the capture.
+
 - The dashboard's **session options** submenu now keeps only its controls;
   provider-key, reasoning-effort, and export explanatory hints were removed.
   The reasoning selector follows the selected provider: enabled and named

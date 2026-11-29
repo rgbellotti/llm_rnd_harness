@@ -413,7 +413,6 @@ mod tests {
             )),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         };
         let unknown = super::set_tool_policy(&state, &["not_a_tool".into()], None, None)
@@ -526,7 +525,6 @@ mod tests {
             )),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         };
         let initial = super::current_tools(&state).await;
@@ -618,7 +616,6 @@ mod tests {
             )),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         }
     }

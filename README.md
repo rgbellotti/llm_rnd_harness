@@ -503,7 +503,7 @@ The model receives that output without an exit-code line. History keeps
 the process exit code on the event and shows it when the run is opened.
 The tool-result heading already shows how long the command took.
 
-The config view has **Review run_cmd output**. It is on at each launch. Accepting still runs the command;
+**Tool Outputs** for `run_cmd` is Approve only unless that menu is set to Allow all. Accepting still runs the command;
 a second dialog then opens with the captured output. Edit or trim that text,
 or leave it unchanged, then choose **Approve & submit content**. Only the
 submitted text reaches the model. The raw capture stays recorded. History
@@ -511,7 +511,7 @@ shows that text once. An edited call or output is that same single block:
 unchanged lines appear once, a removed line is highlighted in red, and the
 line that replaces it follows immediately in green. Web fetch, web search,
 PDF, and corpus edits are marked on the text you reviewed and the text you
-submitted. A `<user_comment>` block is highlighted in that transcript. The choice is fixed when the run starts, and the
+submitted. A `<user_comment>` block is highlighted in that transcript. Allow all for tool outputs submits the capture without that second dialog, and Allow all for tool calls skips both. The menus are fixed when the run starts, and the
 control is refused while a run is in flight. Both dialogs stay open until
 you decide. **Stop run** or a disconnect ends the chain. Closing the browser tab during a run asks you to confirm. If the tab still closes, the live run ends and the transcript stays in history with the status interrupted. Open that row to read it. A harness that stops while a run is marked running records that run as interrupted the next time it starts.
 

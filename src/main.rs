@@ -70,7 +70,7 @@ use server::{
     decision_model_handler, default_model_handler, diff_handler, generate_handler,
     history_delete_handler, history_event_handler, history_get_handler, history_list_handler,
     history_page_handler, history_rounds_handler, model_handler, reasoning_effort_handler,
-    render_handler, role_handler, run_cmd_review_handler, stop_handler, tools_handler,
+    render_handler, role_handler, stop_handler, tools_handler,
 };
 use tools::registry::load_custom_tools;
 
@@ -333,9 +333,6 @@ async fn async_main() {
             stop_next: Arc::new(Mutex::new(None)),
         history,
         memory,
-        review_run_cmd: Arc::new(std::sync::atomic::AtomicBool::new(
-            config::REVIEW_RUN_CMD_DEFAULT,
-        )),
         tool_policy_path: tools::tool_policy_path(),
     };
 
@@ -365,7 +362,6 @@ async fn async_main() {
         .route("/reasoning-effort", post(reasoning_effort_handler))
         .route("/tools", post(tools_handler))
         .route("/test-tool", post(crate::server::test_tool_handler))
-        .route("/run-cmd-review", post(run_cmd_review_handler))
         .route("/role", post(role_handler))
         .route("/decision", post(decision_handler))
         .route("/decision/model", post(decision_model_handler))

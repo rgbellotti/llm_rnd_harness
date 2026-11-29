@@ -1571,14 +1571,11 @@ pub(crate) async fn run_tool_loop(
     // corpus file dropped in mid-session appears in the next run.
     crate::tools::rag::begin_run();
     let run_tools = current_tools(&state).await;
-    // Same rule for command-output review: the checkbox applies to the
-    // next run, and this run keeps the value it started with.
-    let review_shell_output = state
-        .review_run_cmd
-        .load(std::sync::atomic::Ordering::Relaxed);
-    // Same snapshot rule: approve calls and approve outputs apply to the
-    // next run. This run keeps the sets it started with. A name in
-    // approve_calls skips the call dialog and the output review.
+    // Snapshot rule: approve calls and approve outputs apply to the next
+    // run. This run keeps the sets it started with. A name in
+    // approve_calls skips the call dialog and the output review. A name
+    // in approve_outputs skips only the output review. There is no
+    // separate run_cmd review switch.
     let approve_calls = crate::tools::snapshot_name_set(&state.approve_calls);
     let approve_outputs = crate::tools::snapshot_name_set(&state.approve_outputs);
     let tool_names: Vec<String> = run_tools.iter().map(|t| t.function.name.clone()).collect();
@@ -2425,8 +2422,8 @@ pub(crate) async fn run_tool_loop(
             // Web, PDF, and RAG tools only execute after the approval below.
             // Search, fetch, and text-mode PDF extraction add a second review
             // after capture; only the submitted text reaches the model.
-            // `run_cmd` opens that second review when the run started with
-            // command-output review on.
+            // `run_cmd` opens that second review unless Tool Outputs, or
+            // Tool Calls, is Allow all for this name.
 
             // Human-in-the-loop gate: nothing executes until the user
             // approves the exact command or sends alternate instructions
@@ -2639,8 +2636,7 @@ pub(crate) async fn run_tool_loop(
                         argv: custom_spec.as_ref().map(|spec| spec.argv.clone()),
                         provenance: provenance.clone(),
                         output_review: name == crate::tools::run_cmd::TOOL_NAME
-                            && review_shell_output
-                            && !approve_outputs.contains(&name),
+                            && !skip_output_review(&approve_calls, &approve_outputs, &name),
                         reasoning_effort: approval_effort(effort_provider, &reasoning_effort),
                         file_diff: file_diff.map(Box::new),
                         image: None,
@@ -2953,10 +2949,11 @@ pub(crate) async fn run_tool_loop(
                                         exit_code: captured.exit_code,
                                     };
                                     let exec_ms = exec_start.elapsed().as_millis() as u64;
-                                    // Allow all for calls skips the dialog inside this path.
-                                    // With the review switch off, the direct path below
-                                    // already submits the output without a dialog.
-                                    if review_shell_output || approve_outputs.contains(&name) {
+                                    // Approve only opens the output dialog. Allow all for
+                                    // outputs, or Allow all for calls, skips that dialog
+                                    // when the capture can be submitted, and still records
+                                    // the preview.
+                                    {
                                         ctx.record(
                                             "tool_preview",
                                             tool_record_payload(
@@ -3020,9 +3017,6 @@ pub(crate) async fn run_tool_loop(
                                                 "Command review ended without submitted output ({other:?})."
                                             ),
                                         }
-                                    } else {
-                                        shell_exit = captured.exit_code;
-                                        captured.text
                                     }
                                 }
                                 Err(e) => format!("Failed to parse tool arguments: {e}"),
@@ -3578,10 +3572,19 @@ mod protocol_tests {
             stop_next: Arc::new(Mutex::new(None)),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         };
         (state, requests, server)
+    }
+
+    /// Execution tests that are about the command, not the output dialog.
+    /// Tool Outputs → Allow all is what used to be the review checkbox.
+    fn allow_command_output(state: &AppState) {
+        state
+            .approve_outputs
+            .write()
+            .expect("approve_outputs lock")
+            .insert(crate::tools::run_cmd::TOOL_NAME.to_string());
     }
 
     async fn mock_web_chat(
@@ -4144,7 +4147,6 @@ mod protocol_tests {
             stop_next: Arc::new(Mutex::new(None)),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
@@ -4434,6 +4436,7 @@ mod protocol_tests {
             .with_state(requests.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        allow_command_output(&state);
         let loop_state = state.clone();
         let task = tokio::spawn(async move {
             run_tool_loop(
@@ -4458,7 +4461,7 @@ mod protocol_tests {
                 "tool_approval_request" => {
                     let id = event["approval_id"].as_str().unwrap();
                     assert_eq!(event["name"], "run_cmd");
-                    // Review is off for this run: one approval, raw transcript.
+                    // Tool Outputs is Allow all: no second dialog is promised.
                     assert_eq!(event["output_review"], false);
                     let request = state.pending.lock().await.remove(id).unwrap();
                     request
@@ -4471,9 +4474,12 @@ mod protocol_tests {
                         .unwrap();
                     approved += 1;
                 }
+                "tool_preview" => {
+                    assert_eq!(event["exit_code"], 0, "{event}");
+                }
                 "tool_result" => {
                     output = event["output"].as_str().unwrap().to_string();
-                    assert_eq!(event["exit_code"], 0, "{event}");
+                    assert!(event.get("exit_code").is_none(), "{event}");
                 }
                 "done" => done = true,
                 "error" => panic!("unexpected {event}"),
@@ -4505,7 +4511,14 @@ mod protocol_tests {
             .iter()
             .filter(|event| event["type"] == "tool_result")
             .collect();
-        assert_eq!(stored.last().unwrap()["payload"]["exit_code"], 0);
+        let previews: Vec<_> = doc["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "tool_preview")
+            .collect();
+        assert_eq!(previews.last().unwrap()["payload"]["exit_code"], 0);
+        assert!(stored.last().unwrap()["payload"].get("exit_code").is_none());
         assert!(
             !stored.last().unwrap()["payload"]["output"]
                 .as_str()
@@ -4518,8 +4531,11 @@ mod protocol_tests {
             .iter()
             .filter(|event| event["type"] == "approval")
             .collect();
-        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals.len(), 2);
+        assert_eq!(approvals[0]["payload"]["decision"], "approve");
         assert!(approvals[0]["payload"].get("command_timeout").is_none());
+        assert_eq!(approvals[1]["payload"]["decision"], "cmd_result");
+        assert_eq!(approvals[1]["payload"]["auto"], true);
     }
 
     async fn mock_overridden_cmd_chat(
@@ -4567,6 +4583,7 @@ mod protocol_tests {
             .with_state(requests.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        allow_command_output(&state);
         let loop_state = state.clone();
         let task = tokio::spawn(async move {
             run_tool_loop(
@@ -4623,9 +4640,10 @@ mod protocol_tests {
             .iter()
             .filter(|event| event["type"] == "approval")
             .collect();
-        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals.len(), 2);
         assert_eq!(approvals[0]["payload"]["command_timeout"], "none");
         assert_eq!(approvals[0]["payload"]["decision"], "approve");
+        assert_eq!(approvals[1]["payload"]["auto"], true);
     }
 
     async fn mock_alternate_cmd_chat(
@@ -4670,6 +4688,7 @@ mod protocol_tests {
             .with_state(requests.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        allow_command_output(&state);
         let loop_state = state.clone();
         let task = tokio::spawn(async move {
             run_tool_loop(
@@ -4756,11 +4775,7 @@ mod protocol_tests {
     async fn reviewed_command_output_reaches_the_model_as_plain_text() {
         let (mut state, _, unused_server) = setup(false).await;
         unused_server.abort();
-        // This run's own flag. Other tests leave the flag off so the
-        // captured text goes straight to the model.
-        state
-            .review_run_cmd
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Approve only is the default: the capture opens a second dialog.
         let requests: MockRequests = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         state.ollama = Ollama::builder()

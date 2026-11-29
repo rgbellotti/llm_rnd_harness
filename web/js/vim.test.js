@@ -969,12 +969,11 @@ function findId(node, id) {
     return null;
 }
 const vimToggle = findId(configView, 'vim-editing');
-const reviewToggle = findId(configView, 'review-run-cmd');
 evaluate('renderDocs()');
 assert.ok(vimToggle, 'config checkbox');
 assert.equal(vimToggle.checked, true);
-assert.ok(!vimToggle.disabled);
-assert.equal(reviewToggle.disabled, true);
+assert.ok(!vimToggle.disabled, 'vim keys stay switchable during a run');
+assert.equal(findId(configView, 'review-run-cmd'), null);
 assert.equal(findId(configView, 'vim-editing-help'), null);
 function helpText(node) {
     let text = node && node.textContent ? node.textContent : '';

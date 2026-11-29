@@ -781,8 +781,6 @@ struct ConfigResponse {
     approve_calls: Vec<String>,
     /// Tools whose captured output skips the second review on the next run.
     approve_outputs: Vec<String>,
-    /// When true, the next run reviews `run_cmd` output before the model sees it.
-    review_run_cmd: bool,
     /// False when the database could not be opened or a write has failed.
     /// New runs stay refused until the page sends `allow_unrecorded`.
     history_recording: bool,
@@ -1146,7 +1144,6 @@ pub(crate) async fn config_handler(State(state): State<AppState>) -> impl IntoRe
         enabled_tools: policy.enabled,
         approve_calls: policy.approve_calls,
         approve_outputs: policy.approve_outputs,
-        review_run_cmd: state.review_run_cmd.load(Ordering::Relaxed),
         history_recording: state.history.recording(),
         history_error: state.history.failure_reason(),
         reasoning_effort: crate::config::current_reasoning_effort(),
@@ -1213,31 +1210,6 @@ pub(crate) async fn reasoning_effort_handler(
         )
             .into_response(),
     }
-}
-
-#[derive(Deserialize)]
-pub(crate) struct RunCmdReviewRequest {
-    enabled: bool,
-}
-
-/// Turn `run_cmd` output review on or off for the next run. A run in
-/// flight keeps the value it read at start, so this refuses while the
-/// single-run semaphore is held — the same rule as `/tools`.
-pub(crate) async fn run_cmd_review_handler(
-    State(state): State<AppState>,
-    Json(payload): Json<RunCmdReviewRequest>,
-) -> impl IntoResponse {
-    if state.semaphore.available_permits() == 0 {
-        return (
-            StatusCode::CONFLICT,
-            "A run is in flight — change command review when it finishes.".to_string(),
-        )
-            .into_response();
-    }
-    state
-        .review_run_cmd
-        .store(payload.enabled, Ordering::Relaxed);
-    Json(serde_json::json!({ "review_run_cmd": payload.enabled })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1757,7 +1729,6 @@ mod interaction_tests {
             stop_next: Arc::new(Mutex::new(None)),
             history: crate::history::HistoryDb::open(history_path),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         }
     }
@@ -1857,7 +1828,6 @@ mod interaction_tests {
             stop_next: Arc::new(Mutex::new(None)),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         };
         // A run id in the harness' own shape that has not registered
@@ -1914,7 +1884,6 @@ mod interaction_tests {
             stop_next: Arc::new(Mutex::new(None)),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         };
         let interaction = UserInteraction::parse(&serde_json::json!({
@@ -2014,7 +1983,6 @@ mod interaction_tests {
             stop_next: Arc::new(Mutex::new(None)),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         };
         let (sender, _receiver) = oneshot::channel();
@@ -2105,7 +2073,6 @@ mod interaction_tests {
             stop_next: Arc::new(Mutex::new(None)),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         };
         let (sender, receiver) = oneshot::channel();
@@ -2238,7 +2205,6 @@ mod interaction_tests {
             stop_next: Arc::new(Mutex::new(None)),
             history: crate::history::HistoryDb::open(":memory:"),
             memory: crate::memory::MemoryDb::open(":memory:"),
-            review_run_cmd: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tool_policy_path: None,
         }
     }
@@ -2550,31 +2516,6 @@ mod interaction_tests {
         .into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(crate::tools::enabled_tool_names(&state).await, before);
-    }
-
-    #[tokio::test]
-    async fn run_cmd_review_toggle_stores_the_flag_and_refuses_during_a_run() {
-        let state = model_state().await;
-        assert!(!state.review_run_cmd.load(Ordering::Relaxed));
-        let response = run_cmd_review_handler(
-            State(state.clone()),
-            Json(RunCmdReviewRequest { enabled: true }),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(state.review_run_cmd.load(Ordering::Relaxed));
-
-        let _permit = state.semaphore.clone().acquire_owned().await.unwrap();
-        let response = run_cmd_review_handler(
-            State(state.clone()),
-            Json(RunCmdReviewRequest { enabled: false }),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        // The in-flight run keeps the value it will have snapshotted.
-        assert!(state.review_run_cmd.load(Ordering::Relaxed));
     }
 
     #[tokio::test]

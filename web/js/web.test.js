@@ -379,11 +379,6 @@ const showWeb = id => sandbox.showApprovalModal({
         }
         return null;
     };
-    const reviewBox = findId(document.getElementById('configView'), 'review-run-cmd');
-    assert.ok(reviewBox, 'config view renders the run_cmd review checkbox');
-    assert.equal(reviewBox.type, 'checkbox');
-    assert.equal(reviewBox.checked, false);
-    assert.equal(reviewBox.disabled, false);
     let rowText = '';
     const scan = node => {
         rowText += node.textContent || '';
@@ -392,7 +387,7 @@ const showWeb = id => sandbox.showApprovalModal({
     // children[0] is the pane title; the registration round follows it.
     scan(document.getElementById('configView').children[1]);
     assert.match(rowText, /\(local\)/);
-    assert.match(rowText, /Review run_cmd output/);
+    assert.equal(rowText.includes('Review run_cmd output'), false);
     assert.match(rowText, /XAI_API_KEY is loaded/);
     assert.match(rowText, /REFLECTION_API_KEY is loaded/);
     assert.match(rowText, /OPENCODE_API_KEY is loaded/);
@@ -460,16 +455,6 @@ const showWeb = id => sandbox.showApprovalModal({
     };
     rescan(document.getElementById('docsView'));
     assert.equal(secondPass, firstPass, 'renderDocs rebuilds in place, not appends');
-    sandbox.fetch = async (url, options) => {
-        assert.equal(url, '/run-cmd-review');
-        assert.equal(JSON.parse(options.body).enabled, true);
-        return { ok: true, json: async () => ({ review_run_cmd: true }) };
-    };
-    reviewBox.checked = true;
-    await reviewBox.onchange();
-    assert.equal(evaluate('cachedConfig.review_run_cmd'), true);
-    const updated = findId(document.getElementById('configView'), 'review-run-cmd');
-    assert.equal(updated.checked, true);
     evaluate('cachedConfig = ' + JSON.stringify({
         model: 'beam:cloud', model_cloud: true, max_tool_rounds: null,
         workspace_dir: '/tmp', custom_files: [], system_prompt: 'prompt',
@@ -520,8 +505,8 @@ const showWeb = id => sandbox.showApprovalModal({
         else if (String(child.className || '').split(/\s+/).includes('config-check')) markers.push('check');
     }
     const sentenceAt = markers.indexOf('workspace-sentence');
-    assert.deepEqual(markers.slice(sentenceAt, sentenceAt + 9), [
-        'workspace-sentence', 'rule', 'comment-tag-note', 'rule', 'tool-menu', 'check', 'check', 'check', 'rule'
+    assert.deepEqual(markers.slice(sentenceAt, sentenceAt + 8), [
+        'workspace-sentence', 'rule', 'comment-tag-note', 'rule', 'tool-menu', 'check', 'check', 'rule'
     ]);
     assert.ok(markers.indexOf('theme-presets') > markers.lastIndexOf('rule'));
     const commentNote = findId(configHead, 'comment-tag-note');
