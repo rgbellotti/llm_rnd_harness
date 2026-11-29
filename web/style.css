@@ -465,7 +465,7 @@
         .round-expand-hit { display: none; }
         /* The work pane's directory tree. Plain text on purpose: a drag
            across lines selects several names for the prompt, and a single
-           click (no selection) copies that one path. */
+           click (no selection) copies that name's absolute path. */
         #workTree { margin: 0.35rem 0 0; padding: 0.45rem 0.55rem; border: 1px solid var(--h-border, #334455); border-radius: 4px; background: var(--h-inset, #0a1a28); max-height: 62vh; overflow: auto; flex-shrink: 0; }
         .work-entry { cursor: pointer; }
         .work-entry:hover { background: rgba(122, 176, 208, 0.16); }
@@ -475,6 +475,36 @@
         .work-root { color: var(--h-link, #7ab0d0); cursor: pointer; overflow-wrap: anywhere; }
         .work-root:hover { text-decoration: underline; }
         .work-head-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem 0.65rem; }
+        /* Copy confirmation sits opposite the pane title, in the card's
+           lighter surface. It is taken out of flow so showing it cannot
+           shift the tree. A long path is cropped from the head in script
+           (`copied: ...rest/of/path.txt`); overflow hidden is the backup
+           until that measurement runs. */
+        .work-title-row { position: relative; min-height: 1.62rem; margin: 0 0 0.45rem 0; }
+        .work-title-row .pane-title { margin: 0; }
+        .work-copy-note {
+            position: absolute;
+            top: 0;
+            right: 0;
+            width: calc(100% - 10.5rem);
+            max-width: calc(100% - 10.5rem);
+            height: 1.62rem;
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            text-align: right;
+            visibility: hidden;
+            pointer-events: none;
+            color: var(--h-text, #aaaa77);
+            font-family: ui-monospace, monospace;
+            font-size: 0.78rem;
+            line-height: 1.62rem;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: clip;
+            z-index: 1;
+        }
+        .work-copy-note.is-visible { visibility: visible; pointer-events: auto; }
         /* History condensation keeps the rendered round and clips it.
            The veil is painted inside the border and clipped to the same
            curve, so it cannot sit above the top edge or square off the corners. */

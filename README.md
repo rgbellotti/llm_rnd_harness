@@ -426,12 +426,13 @@ large tree capped for readability.
 
 The listing is one surface with two affordances:
 
-- **Click** a name to copy that path to the clipboard — the
-  workspace-relative form every tool accepts (`run_cmd` runs in the
-  workspace, `view_img` and `write_file` resolve relative paths against
-  it). A directory copies with its trailing `/`, so a pasted directory is
-  ready for a filename to follow it. The root path printed beside the
-  heading copies the same way — the absolute directory, slash included.
+- **Click** a name to copy its full path on disk — the absolute OS path,
+  so a paste tells the model exactly where the file or directory is. A
+  directory copies with its trailing `/`, so a pasted directory is ready
+  for a filename to follow it. The root path printed under the heading
+  copies the same way. Tools still accept a workspace-relative path
+  (`run_cmd` runs in the workspace; `view_img` and `write_file` resolve
+  relative paths against it); the click copies the absolute form.
 - **Drag** across the lines and the names select as plain text, so several
   filenames can be pasted straight into the prompt and the model receives
   exact addresses, not guesses.

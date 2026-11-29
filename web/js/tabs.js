@@ -1219,7 +1219,7 @@ function renderDocs() {
     ]);
     docsSection(view, 'Work directory', [
         'The `work` pane prints the workspace directory: the root\'s own files first, then the subdirectories fanned out beneath them, three path levels deep, dot entries and the rest of a large tree capped for readability.',
-        'Click a name to copy its workspace-relative path (the form every tool accepts).',
+        'Click a name to copy its full path on disk, so a prompt can name the file or directory exactly. A directory keeps its trailing slash. Tools still accept a workspace-relative path.',
         'Right-click a subdirectory to collapse or expand it (the hover note names its state), and the order pill flips whether files or directories list first at every level, remembered per browser.',
         'Opening the pane re-reads the directory when the listing is stale, `refresh` re-reads it now, and starting a run closes the pane back to the session column.',
     ]);

@@ -103,23 +103,33 @@ const listing = {
     // The tree carries one delegated click listener; the span is the target.
     const treeEl = elements.get('workTree');
     const clickTree = event => treeEl._listeners.click[0](event);
+    const copyNote = elements.get('workCopyNote');
+    assert.equal(copyNote.style.visibility, 'hidden', 'the flash exists and stays invisible until a copy');
     const span = spans().find(el => el.getAttribute('data-path') === 'src/main.rs');
     clickTree({ target: span });
     await drain();
-    assert.equal(copied, 'src/main.rs');
-    assert.match(elements.get('workNote').textContent, /^copied: src\/main\.rs$/);
+    assert.equal(copied, '/tmp/lab/src/main.rs');
+    assert.equal(copyNote.style.visibility, 'visible');
+    assert.match(copyNote.textContent, /^copied: \/tmp\/lab\/src\/main\.rs$/);
+    assert.equal(copyNote.getAttribute('data-full'), 'copied: /tmp/lab/src/main.rs');
+    assert.doesNotMatch(elements.get('workNote').textContent, /copied:/, 'the flow note is not the flash');
+    assert.equal(elements.get('workCopyNote'), copyNote, 'the flash node is not recreated');
 
-    // A directory click copies the trailing slash with it.
+    // A directory click copies the absolute path, trailing slash included.
     const docs = spans().find(el => el.getAttribute('data-path') === 'docs/');
     clickTree({ target: docs });
     await drain();
-    assert.equal(copied, 'docs/');
+    assert.equal(copied, '/tmp/lab/docs/');
 
     // The root path sits in the head row under the pane title — printed
     // verbatim, click copies the absolute directory with the trailing
     // slash. The row holds two actions: refresh and the order pill.
     const workView = elements.get('workView');
-    assert.equal(workView.children[0].className, 'pane-title', 'the pane opens with the large title');
+    const titleRow = workView.children[0];
+    assert.equal(titleRow.className, 'work-title-row', 'title and flash share a static row');
+    assert.equal(titleRow.children[0].className, 'pane-title', 'the pane opens with the large title');
+    assert.equal(titleRow.children[1].id, 'workCopyNote');
+    assert.equal(titleRow.children.length, 2, 'a second copy does not insert another flash');
     const headRow = workView.children[1];
     assert.equal(headRow.children[0].id, 'workRoot');
     assert.equal(headRow.children[0].textContent, '/tmp/lab');
@@ -205,6 +215,58 @@ const listing = {
     evaluate('closeWork()');
     assert.equal(evaluate('workActive'), false);
     assert.equal(document.getElementById('workView').style.display, 'none');
+
+    // ---- absolute join and head-crop ----
+    // The clipboard path is the OS path. A root that already ends in a
+    // separator is not doubled; a Windows root keeps backslashes.
+    assert.equal(evaluate('absoluteWorkPath("src/main.rs")'), '/tmp/lab/src/main.rs');
+    evaluate('workListing = { root: "/tmp/lab/", entries: [] }');
+    assert.equal(evaluate('absoluteWorkPath("docs/")'), '/tmp/lab/docs/');
+    evaluate('workListing = { root: "C:\\\\lab", entries: [] }');
+    assert.equal(evaluate('absoluteWorkPath("src/main.rs")'), 'C:\\lab\\src\\main.rs');
+    evaluate('workListing = ' + JSON.stringify(listing));
+
+    // Display only: a line that fits is unchanged; overflow keeps the
+    // prefix and crops the head of the path so the filename remains.
+    assert.equal(
+        evaluate('cropCopiedLabel("copied: /very/long/rest/of/path.txt", 200)'),
+        'copied: /very/long/rest/of/path.txt'
+    );
+    assert.equal(
+        evaluate('cropCopiedLabel("copied: /very/long/rest/of/path.txt", 27)'),
+        'copied: ...rest/of/path.txt'
+    );
+    assert.equal(
+        evaluate('cropCopiedLabel("copy failed: /very/long/rest/of/path.txt", 24)'),
+        'copy failed: ...path.txt'
+    );
+    const flash = elements.get('workCopyNote');
+    const fullLabel = 'copied: /very/long/rest/of/path.txt';
+    Object.defineProperty(flash, 'clientWidth', { configurable: true, get() { return 270; } });
+    Object.defineProperty(flash, 'scrollWidth', {
+        configurable: true,
+        get() { return String(this.textContent || '').length * 10; },
+    });
+    evaluate('fitWorkCopyNote(document.getElementById("workCopyNote"), ' + JSON.stringify(fullLabel) + ')');
+    assert.equal(flash.textContent, 'copied: ...rest/of/path.txt', 'overflow crops the head, not the filename');
+    Object.defineProperty(flash, 'clientWidth', { configurable: true, get() { return 1000; } });
+    evaluate('fitWorkCopyNote(document.getElementById("workCopyNote"), ' + JSON.stringify(fullLabel) + ')');
+    assert.equal(flash.textContent, fullLabel, 'a line that fits is not cropped');
+
+    // Hiding flips visibility on the same node. It does not remove it.
+    let hide = null;
+    sandbox.setTimeout = fn => { hide = fn; return 7; };
+    sandbox.writeOsClipboard = text => { copied = String(text); return Promise.resolve(false); };
+    evaluate('copyWorkPath("Cargo.toml")');
+    await drain();
+    assert.equal(copied, '/tmp/lab/Cargo.toml');
+    assert.equal(flash.style.visibility, 'visible');
+    assert.equal(flash.textContent, 'copy failed: /tmp/lab/Cargo.toml');
+    assert.equal(typeof hide, 'function');
+    hide();
+    assert.equal(flash.style.visibility, 'hidden', 'the flash hides without leaving the document');
+    assert.equal(elements.get('workCopyNote'), flash);
+    assert.equal(workView.children[0].children.length, 2);
 
     console.log('Work pane tests passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

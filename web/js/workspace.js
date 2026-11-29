@@ -1,9 +1,11 @@
 // workspace.js — the "work" pane: a listing of the workspace directory.
 // One surface, two affordances: the lines are plain text, so several
 // names can be dragged over with the mouse and copied for a prompt; and a
-// plain click on one name (or the root path beside the heading) copies
-// that path — directories and the root carry a trailing slash, ready for
-// a filename to follow. The listing comes from GET /workspace (capped
+// plain click on one name (or the root path under the heading) copies
+// that absolute OS path — directories and the root carry a trailing
+// slash, ready for a filename to follow. The confirmation is a static
+// element opposite the title; it is never inserted or removed, so the
+// tree does not jump. The listing comes from GET /workspace (capped
 // server-side) and refreshes when it is stale. Needs core.js (apiFetch,
 // setStatus, writeOsClipboard) and tabs.js (deactivatePanes, showSession,
 // renderTabBar).
@@ -15,7 +17,7 @@ let workActive = false;
 let workListing = null;
 let workFetchedAt = 0;
 let workBusy = false;
-let workNoteTimer = null;
+let workCopyTimer = null;
 const WORK_STALE_MS = 30000;
 
 // Display order: files or directories first, tree-wide. Remembered per
@@ -69,10 +71,22 @@ function ensureWorkSkeleton() {
     const view = document.getElementById('workView');
     if (!view || view.getAttribute('data-built') === '1') return;
     view.setAttribute('data-built', '1');
+    // The title and the copy flash share one row. The flash is created
+    // once and only toggles visibility, so a click cannot push the tree.
+    const titleRow = document.createElement('div');
+    titleRow.className = 'work-title-row';
     const title = document.createElement('h2');
     title.className = 'pane-title';
     title.textContent = 'Workspace';
-    view.appendChild(title);
+    titleRow.appendChild(title);
+    const copyNote = document.createElement('span');
+    copyNote.id = 'workCopyNote';
+    copyNote.className = 'work-copy-note';
+    copyNote.setAttribute('aria-live', 'polite');
+    copyNote.setAttribute('aria-hidden', 'true');
+    copyNote.style.visibility = 'hidden';
+    titleRow.appendChild(copyNote);
+    view.appendChild(titleRow);
     const headRow = document.createElement('div');
     headRow.className = 'work-head-row';
     // The verbatim workspace root, printed under the title and clickable
@@ -110,7 +124,7 @@ function ensureWorkSkeleton() {
     view.appendChild(tree);
     const hint = document.createElement('p');
     hint.className = 'hint';
-    hint.textContent = 'Left-click to copy the relative path. Right-click to collapse/expand a subdirectory.';
+    hint.textContent = 'Left-click to copy the full path. Right-click to collapse/expand a subdirectory.';
     view.appendChild(hint);
     if (typeof tree.addEventListener === 'function') {
         tree.addEventListener('click', onWorkTreeClick);
@@ -233,19 +247,35 @@ function onWorkTreeContextMenu(event) {
     renderWorkListing(workListing);
 }
 
-// The absolute workspace path with its trailing slash: a pasted root is
-// ready for a filename the same way a pasted directory is.
+// The absolute workspace path with its trailing separator: a pasted
+// root is ready for a filename the same way a pasted directory is. A
+// Windows root keeps backslashes; everything else uses `/`.
 function workRootPath() {
     const root = workListing && workListing.root ? String(workListing.root) : '';
     if (!root) return '';
-    return root.endsWith('/') ? root : root + '/';
+    if (/[\\/]$/.test(root)) return root;
+    return root + (root.includes('\\') && !root.includes('/') ? '\\' : '/');
+}
+
+// Tree rows store a workspace-relative path so collapse keys stay stable.
+// The clipboard and the flash use the absolute OS path, so a paste tells
+// the model exactly where the file or directory is.
+function absoluteWorkPath(path) {
+    const text = String(path || '');
+    if (!text) return '';
+    if (text.startsWith('/') || text.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(text)) return text;
+    const root = workRootPath();
+    if (!root) return text;
+    const sep = root.includes('\\') && !root.includes('/') ? '\\' : '/';
+    return root + text.replace(/^[\\/]+/, '').replace(/[\\/]/g, sep);
 }
 
 // One copy path for every clickable element in the pane. A drag that
 // selected text is not a click: the selection is the person's own copy,
 // so it is left alone.
 function copyWorkPath(path) {
-    if (!path) return;
+    const full = absoluteWorkPath(path);
+    if (!full) return;
     let selected = '';
     try {
         if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
@@ -254,8 +284,8 @@ function copyWorkPath(path) {
     } catch (e) {}
     if (selected && selected.trim()) return;
     if (typeof writeOsClipboard !== 'function') return;
-    writeOsClipboard(path).then(ok => flashWorkNote(
-        ok ? ('copied: ' + path) : ('copy failed: ' + path)
+    writeOsClipboard(full).then(ok => flashWorkNote(
+        ok ? ('copied: ' + full) : ('copy failed: ' + full)
     ));
 }
 
@@ -265,12 +295,77 @@ function onWorkTreeClick(event) {
     copyWorkPath(String(target.getAttribute('data-path') || ''));
 }
 
+// The flash is the static element opposite the title. Visibility flips;
+// the node stays, so the listing cannot shift when the message appears.
 function flashWorkNote(text) {
-    const note = document.getElementById('workNote');
+    const note = document.getElementById('workCopyNote');
     if (!note) return;
-    note.textContent = text;
-    if (workNoteTimer && typeof clearTimeout === 'function') clearTimeout(workNoteTimer);
-    workNoteTimer = typeof setTimeout === 'function'
-        ? setTimeout(() => { note.textContent = ''; workNoteTimer = null; }, 1500)
+    const label = String(text || '');
+    note.title = label;
+    note.setAttribute('data-full', label);
+    note.setAttribute('aria-hidden', 'false');
+    note.style.visibility = 'visible';
+    if (note.classList && typeof note.classList.add === 'function') note.classList.add('is-visible');
+    fitWorkCopyNote(note, label);
+    if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+            if (note.getAttribute('data-full') !== label) return;
+            if (note.style.visibility === 'hidden') return;
+            fitWorkCopyNote(note, label);
+        });
+    }
+    if (workCopyTimer && typeof clearTimeout === 'function') clearTimeout(workCopyTimer);
+    workCopyTimer = typeof setTimeout === 'function'
+        ? setTimeout(() => {
+            note.style.visibility = 'hidden';
+            if (note.classList && typeof note.classList.remove === 'function') note.classList.remove('is-visible');
+            note.setAttribute('aria-hidden', 'true');
+            workCopyTimer = null;
+        }, 1500)
         : null;
+}
+
+// On-screen label only. A line that fits is unchanged. A line that does
+// not keeps the `copied: ` / `copy failed: ` prefix and replaces the head
+// of the path with `...`, so the filename stays visible:
+// `copied: ...rest/of/path.txt`. `maxLen` is a character budget.
+function cropCopiedLabel(full, maxLen) {
+    const text = String(full || '');
+    const limit = Number(maxLen) || 0;
+    if (limit < 1 || text.length <= limit) return text;
+    const match = /^(copied: |copy failed: )([\s\S]*)$/.exec(text);
+    const prefix = match ? match[1] : '';
+    const path = match ? match[2] : text;
+    const mark = '...';
+    const room = limit - prefix.length - mark.length;
+    if (room >= 1) return prefix + mark + path.slice(path.length - room);
+    if (limit <= mark.length) return mark.slice(0, limit);
+    return mark + text.slice(text.length - (limit - mark.length));
+}
+
+// Crop only when the static flash actually overflows. No layout (a test
+// DOM, or a pane that is not shown) leaves the full label in place.
+function fitWorkCopyNote(note, full) {
+    if (!note) return;
+    const text = String(full || '');
+    note.textContent = text;
+    const limit = Number(note.clientWidth) || 0;
+    const scroll = Number(note.scrollWidth) || 0;
+    if (!limit || !scroll || scroll <= limit) return;
+    let lo = 1;
+    let hi = text.length - 1;
+    let best = cropCopiedLabel(text, 1);
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const candidate = cropCopiedLabel(text, mid);
+        note.textContent = candidate;
+        const width = Number(note.scrollWidth) || 0;
+        if (width && width <= limit) {
+            best = candidate;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    note.textContent = best;
 }
