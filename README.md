@@ -421,8 +421,9 @@ active gets a "busy" message instead of interleaving runs.
 The **work** button on the dashboard opens a pane that prints the workspace
 directory: the root's own files first (a download dropped into the harness
 directory surfaces immediately at the top), then the subdirectories fanned
-out beneath — three path levels deep, dot entries and the tail of a very
-large tree capped for readability.
+out beneath — six path levels deep, dot entries and the tail of a very
+large tree capped for readability. Right-click collapse/expand follows
+those six levels, three directory layers further than the old cap.
 
 The listing is one surface with two affordances:
 

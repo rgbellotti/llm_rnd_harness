@@ -32,6 +32,11 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ### Changed
 
+- The work pane lists six path levels instead of three, so right-click
+  collapse/expand reaches three more directory layers. The listing cap
+  rose with the depth so a deep first folder does not hide later root
+  entries.
+
 - The config view no longer has **Review run_cmd output**. That checkbox
   duplicated the `run_cmd` **Tool Outputs** menu. Approve only still opens
   the output dialog; Allow all still submits the capture.

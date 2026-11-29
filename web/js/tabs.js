@@ -1202,7 +1202,7 @@ function renderDocs() {
         '`project_mem` is off until a project is selected and the checkbox is turned on. Turning it on starts at `Allow all`. History keeps every memory read and write. Continue and Compact leave those actions out. The provider copy does too. HID recall stays a person action.',
     ]);
     docsSection(view, 'Work directory', [
-        'The `work` pane prints the workspace directory: the root\'s own files first, then the subdirectories fanned out beneath them, three path levels deep, dot entries and the rest of a large tree capped for readability.',
+        'The `work` pane prints the workspace directory: the root\'s own files first, then the subdirectories fanned out beneath them, six path levels deep, dot entries and the rest of a large tree capped for readability. Right-click collapse/expand follows those six levels.',
         'Click a name to copy its full path on disk, so a prompt can name the file or directory exactly. A directory keeps its trailing slash. Tools still accept a workspace-relative path.',
         'Right-click a subdirectory to collapse or expand it (the hover note names its state), and the order pill flips whether files or directories list first at every level, remembered per browser.',
         'Opening the pane re-reads the directory when the listing is stale, `refresh` re-reads it now, and starting a run closes the pane back to the session column.',

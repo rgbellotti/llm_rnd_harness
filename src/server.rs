@@ -1008,13 +1008,21 @@ pub(crate) struct WorkspaceListing {
     truncated: bool,
 }
 
-/// Deepest path shown, counted in components: `src/tools/x.rs` is three.
-/// Deeper directories appear as plain names a person opens on disk.
-const WORKSPACE_MAX_DEPTH: usize = 3;
+/// Deepest path shown, counted in components: `a/b/c/d/e/f` is six.
+/// A directory at this depth is listed but not descended, so right-click
+/// collapse/expand reaches the five directory layers above it — three
+/// more than the old cap of three. Deeper directories appear as plain
+/// names a person opens on disk.
+const WORKSPACE_MAX_DEPTH: usize = 6;
 /// Total lines the walk may produce, bounding one request's filesystem
-/// work and the pane's size. Dot entries (`.git`, editor caches) are
-/// skipped before the budget and never count against it.
-const WORKSPACE_MAX_ENTRIES: usize = 400;
+/// work and the pane's size. The walk is depth-first, so a cap that fit
+/// three levels is spent inside the first deep folder once six levels
+/// are expanded and later root entries disappear. 8_000 covers a
+/// depth-six listing of this tree (about 5_400 non-dot names) with
+/// headroom and still stops a huge tree from stalling the pane. Dot
+/// entries (`.git`, editor caches) are skipped before the budget and
+/// never count against it.
+const WORKSPACE_MAX_ENTRIES: usize = 8_000;
 
 /// Read one directory level. Directories first, then files, each
 /// alphabetical. An unreadable level renders as nothing rather than an
@@ -3040,21 +3048,36 @@ mod workspace_tests {
     #[test]
     fn nests_children_and_stops_at_the_depth_cap() {
         let root = temp_tree("depth");
-        // a/b/c/deep.txt is four components: a and b are expanded, the
-        // third level is listed as names but not descended into.
-        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
-        touch(&root.join("a/b/c/deep.txt"), "deep");
+        // a/b/c/d/e/f/deep.txt is seven components. a through e are
+        // expanded (the collapsible layers), and f is listed but not
+        // descended into. That is three more collapsible layers than
+        // the old cap, which stopped at c.
+        std::fs::create_dir_all(root.join("a/b/c/d/e/f")).unwrap();
+        touch(&root.join("a/b/c/d/e/f/deep.txt"), "deep");
         touch(&root.join("a/one.rs"), "1");
         let mut budget = WORKSPACE_MAX_ENTRIES;
-        let (entries, _) = walk_workspace(&root, 1, &mut budget);
+        let (entries, truncated) = walk_workspace(&root, 1, &mut budget);
+        assert!(!truncated);
         assert_eq!(names(&entries), vec!["a"]);
-        let a = &entries[0].children[0];
-        let b = &a.children[0];
-        assert_eq!((a.name.as_str(), a.dir), ("b", true));
-        assert_eq!(b.name, "c");
-        assert!(b.dir);
-        // The depth cap stopped the descent: c has no children listed.
-        assert!(b.children.is_empty());
+        // Deeper levels list directories before files.
+        assert_eq!(names(&entries[0].children), vec!["b", "one.rs"]);
+        let mut node = &entries[0];
+        for expected in ["b", "c", "d", "e", "f"] {
+            assert!(
+                node.children.iter().any(|child| child.name == expected && child.dir),
+                "missing expanded directory {expected} under {}",
+                node.name
+            );
+            node = node
+                .children
+                .iter()
+                .find(|child| child.name == expected)
+                .unwrap();
+        }
+        assert_eq!(node.name, "f");
+        assert!(node.dir);
+        // The depth cap stopped the descent: f has no children listed.
+        assert!(node.children.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
