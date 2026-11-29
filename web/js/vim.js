@@ -27,6 +27,8 @@ const VIM_UNDO_SNAP_MAX = 512 * 1024;
 const VIM_PASS = {
     ArrowLeft: true, ArrowRight: true, ArrowUp: true, ArrowDown: true,
     Home: true, End: true, PageUp: true, PageDown: true,
+    // Tab stays a pass key so the prompt handler can insert spaces.
+    // Other fields still use Tab to move focus.
     Backspace: true, Delete: true, Tab: true,
     Shift: true, Control: true, Alt: true, Meta: true,
     CapsLock: true, ContextMenu: true, Dead: true, Process: true, Unidentified: true

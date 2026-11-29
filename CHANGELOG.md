@@ -58,6 +58,8 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ### Fixed
 
+- Tab in the prompt box inserts four spaces instead of moving focus to the vim keys switch. A selection indents the touched lines. Shift+Tab removes one indent.
+
 - A `write_file` edit above the preview cap no longer reports `+0 -0`
   lines. The write still lands. The approval dialog shows an excerpt of
   the change, and the tool result reports byte and line sizes instead of

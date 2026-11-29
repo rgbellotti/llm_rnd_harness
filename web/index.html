@@ -110,7 +110,7 @@
     <div id="pruneNote"></div>
     <div id="promptDock">
     <div id="promptFrame">
-    <textarea id="prompt" spellcheck="true" placeholder="TIP: use this first line as the Title for your session tab. \n Actual prompt on next line..."></textarea>
+    <textarea id="prompt" spellcheck="true" title="Tab inserts four spaces. Shift+Tab removes one indent." placeholder="TIP: use this first line as the Title for your session tab. \n Actual prompt on next line..."></textarea>
     </div>
     <div id="promptClipStrip" style="display: none;">
         <button id="clipPromptBtn" class="toggle-link" type="button" title="Toggle between the 8-line clip and the full prompt box">show full prompt</button>
@@ -122,6 +122,7 @@
         </label>
         <span class="vim-tip" tabindex="0" aria-describedby="vimTipBody">(?)<span id="vimTipBody" class="vim-tip-body" role="tooltip">
             <span class="vim-tip-title">Vim keys</span>
+            <span>Tab inserts four spaces in the prompt. Shift+Tab removes one indent.</span>
             <span>Counts work: 3w, 2dd, 12G</span>
             <span>h j k l — left, down, up, right</span>
             <span>w b e — word; W B E — WORD; ge — end of previous word</span>

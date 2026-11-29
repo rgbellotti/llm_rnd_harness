@@ -1166,7 +1166,7 @@ that text in this browser and then empties the box. Restore puts the stored
 text back and leaves it stored. While you edit, that copy refreshes after
 about 3 seconds of inactivity, and again if the page closes, unless
 Prompt autosave is off in Config. An empty box
-does not erase it. The editor also has
+does not erase it. Tab in the prompt box inserts four spaces and does not move focus to the vim keys switch. A selection indents the touched lines instead of replacing them. Shift+Tab removes one indent. Ctrl, Alt, or Meta with Tab still pass through. The editor also has
 character/line counters, and **Upload files**
 (text only, 1 MB each), inserted as:
 

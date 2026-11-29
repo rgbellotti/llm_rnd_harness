@@ -1229,6 +1229,7 @@ function renderDocs() {
         'Counts work (`3w`, `2dd`, `12G`). Motions include `h j k l`, `w b e`, `W B E`, `ge`, `0 ^ $`, `gg` `G`, `f t F T` with `;` `,`, `%`, `{` `}`, and `/` `?` `n` `N` `*` `#`. A lowercase search ignores case.',
         '`d` `c` `y` are operators, including `iw` `aw` and quote or bracket objects (`diw`, `ci"`, `da(`). `dd` `cc` `yy` `D` `C` `x` `X` `s` edit the line or the character. `p` `P` paste the unnamed register. `u` undoes a vim edit. `Ctrl-r` in `Normal` mode redoes. `Ctrl-d` and `Ctrl-u` move half a page. `.` repeats the last change.',
         '`v` and `V` select with the textarea selection, so copy, cut, and paste stay the browser keys. Arrow keys, Backspace, and Delete do too. `i` `a` `I` `A` `o` `O` enter insert. `r` replaces a character, `~` changes case, `J` joins lines, and `>>` `<<` indent.',
+        'Tab in the prompt box inserts four spaces and does not move focus, whether or not vim keys are on. A selection indents those lines instead of replacing them. Shift+Tab removes one indent. Ctrl, Alt, or Meta with Tab still pass through.',
         'Large prompts stay in the native textarea. The caret is measured from a line index, or from one persistent mirror when a line wraps, instead of rebuilding the text in front of the caret on every key.',
     ]);
     vim.id = 'vim-editing-help';

@@ -62,6 +62,135 @@ document.getElementById('prompt').addEventListener('input', () => {
     commitComposerEdit();
     schedulePromptSnapshot();
 });
+// Tab is a focus key in the browser. Inside this box it inserts spaces
+// instead of moving to the vim-keys switch under the editor. Four spaces,
+// not a tab character: the prompt is sent as text and tab-size is not set.
+// A selection indents the touched lines rather than replacing them, so an
+// accidental Tab cannot delete a highlight. Shift+Tab removes one indent.
+// Ctrl, Alt, or Meta with Tab still pass through (browser tab switching).
+const PROMPT_INDENT = '    ';
+function promptLineStart(value, pos) {
+    const at = value.lastIndexOf('\n', pos - 1);
+    return at < 0 ? 0 : at + 1;
+}
+function promptIndentBlockEnd(value, start, end) {
+    let at = end;
+    if (end > start && value.charAt(end - 1) === '\n') at = end - 1;
+    const nl = value.indexOf('\n', at);
+    return nl < 0 ? value.length : nl;
+}
+function promptOutdentLine(line) {
+    if (line.charAt(0) === '\t') return line.slice(1);
+    let n = 0;
+    while (n < PROMPT_INDENT.length && line.charAt(n) === ' ') n++;
+    return line.slice(n);
+}
+function promptTabEdit(value, start, end, outdent) {
+    const text = value == null ? '' : String(value);
+    let a = start == null ? text.length : start;
+    let b = end == null ? a : end;
+    if (a < 0) a = 0;
+    if (b < 0) b = 0;
+    if (a > text.length) a = text.length;
+    if (b > text.length) b = text.length;
+    if (a > b) {
+        const swap = a;
+        a = b;
+        b = swap;
+    }
+    if (a === b && !outdent) {
+        return {
+            value: text.slice(0, a) + PROMPT_INDENT + text.slice(b),
+            selectionStart: a + PROMPT_INDENT.length,
+            selectionEnd: a + PROMPT_INDENT.length
+        };
+    }
+    const lineStart = promptLineStart(text, a);
+    const blockEnd = promptIndentBlockEnd(text, a, b);
+    const lines = text.slice(lineStart, blockEnd).split('\n');
+    const removed = [];
+    const next = lines.map(function (line) {
+        if (!outdent) {
+            removed.push(0);
+            return PROMPT_INDENT + line;
+        }
+        const out = promptOutdentLine(line);
+        removed.push(line.length - out.length);
+        return out;
+    });
+    const replaced = next.join('\n');
+    const edited = text.slice(0, lineStart) + replaced + text.slice(blockEnd);
+    if (a === b) {
+        const before = a - lineStart;
+        const cut = Math.min(removed[0] || 0, before);
+        const caret = a - cut;
+        return { value: edited, selectionStart: caret, selectionEnd: caret };
+    }
+    return {
+        value: edited,
+        selectionStart: lineStart,
+        selectionEnd: lineStart + replaced.length
+    };
+}
+function promptPlaceCaret(el, start, end) {
+    try {
+        if (typeof el.setSelectionRange === 'function') el.setSelectionRange(start, end);
+        else {
+            el.selectionStart = start;
+            el.selectionEnd = end;
+        }
+    } catch (e) {
+        el.selectionStart = start;
+        el.selectionEnd = end;
+    }
+}
+function promptNotifyInput(el) {
+    if (!el || typeof el.dispatchEvent !== 'function') return;
+    try {
+        let event = null;
+        if (typeof InputEvent === 'function') event = new InputEvent('input', { bubbles: true });
+        else if (typeof Event === 'function') event = new Event('input', { bubbles: true });
+        if (event) el.dispatchEvent(event);
+    } catch (e) {}
+}
+function applyPromptTab(el, outdent) {
+    if (!el) return false;
+    const value = el.value || '';
+    let start = el.selectionStart;
+    let end = el.selectionEnd;
+    if (start == null) start = value.length;
+    if (end == null) end = start;
+    const edit = promptTabEdit(value, start, end, outdent);
+    if (edit.value === value) {
+        promptPlaceCaret(el, edit.selectionStart, edit.selectionEnd);
+        return false;
+    }
+    const a = Math.min(start, end);
+    const b = Math.max(start, end);
+    const from = (a === b && !outdent) ? a : promptLineStart(value, a);
+    const to = (a === b && !outdent) ? b : promptIndentBlockEnd(value, a, b);
+    const insert = edit.value.slice(from, edit.value.length - (value.length - to));
+    if (typeof el.setRangeText === 'function') {
+        el.setRangeText(insert, from, to, 'end');
+    } else {
+        el.value = edit.value;
+    }
+    promptPlaceCaret(el, edit.selectionStart, edit.selectionEnd);
+    promptNotifyInput(el);
+    return true;
+}
+function onPromptTabKey(event) {
+    if (!event || event.key !== 'Tab') return;
+    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    const el = event.target;
+    if (!el || el.disabled || el.readOnly) return;
+    const prompt = document.getElementById('prompt');
+    if (!prompt || el !== prompt) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    applyPromptTab(el, !!event.shiftKey);
+}
+document.getElementById('prompt').addEventListener('keydown', onPromptTabKey);
 function mirrorPromptToSession() {
     const box = document.getElementById('prompt');
     const value = box ? (box.value || '') : '';
