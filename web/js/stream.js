@@ -397,6 +397,105 @@ async function stopRun() {
         setStatus('Stop failed: ' + e.message);
     }
 }
+const PHASE_SKIP_DEFAULTS = {
+    think: 'Previous thinking block started looping or drifting.',
+    wait: 'Previous tool call stalled or took longer than expected.'
+};
+let phaseSkipGen = null;
+let phaseSkipKind = null;
+function closePhaseSkip() {
+    const overlay = document.getElementById('phaseSkipOverlay');
+    if (overlay) overlay.style.display = 'none';
+    phaseSkipGen = null;
+    phaseSkipKind = null;
+    if (typeof setPhaseSkipOpen === 'function') setPhaseSkipOpen(false);
+}
+function openPhaseSkip(kind, generation) {
+    const overlay = document.getElementById('phaseSkipOverlay');
+    if (!overlay) return;
+    phaseSkipGen = generation;
+    phaseSkipKind = kind;
+    const input = document.getElementById('phaseSkipReason');
+    const error = document.getElementById('phaseSkipError');
+    const hint = document.getElementById('phaseSkipHint');
+    if (input) input.value = PHASE_SKIP_DEFAULTS[kind] || '';
+    if (error) error.textContent = '';
+    if (hint) {
+        hint.textContent = kind === 'wait'
+            ? 'The tool call was ended before it finished. The note below is sent to the model and the run continues.'
+            : 'The thinking block was ended before it finished. The note below is sent to the model and the run continues.';
+    }
+    overlay.style.display = '';
+    if (typeof setPhaseSkipOpen === 'function') setPhaseSkipOpen(true);
+    if (typeof trapOverlayFocus === 'function') trapOverlayFocus(overlay, null);
+    if (input && typeof input.focus === 'function') {
+        input.focus();
+        try { input.setSelectionRange(input.value.length, input.value.length); } catch (e) {}
+    }
+}
+async function beginPhaseSkip(kind) {
+    const skip = document.getElementById('runLaneSkip');
+    if (skip) skip.disabled = true;
+    const s = getSession(runningSid);
+    if (s && s.runId) {
+        // Session id is not the run id. run_started carries runId.
+    }
+    try {
+        const res = await apiFetch('/phase-skip', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ run_id: (s && s.runId) || null, kind, step: 'begin' })
+        });
+        if (!res.ok) {
+            setStatus('Could not end wait: ' + await res.text());
+            if (skip) skip.disabled = false;
+            return;
+        }
+        const body = await res.json().catch(() => ({}));
+        openPhaseSkip(kind, body.generation);
+    } catch (e) {
+        setStatus('Could not end wait: ' + e.message);
+        if (skip) skip.disabled = false;
+    }
+}
+async function submitPhaseSkip() {
+    const input = document.getElementById('phaseSkipReason');
+    const button = document.getElementById('phaseSkipSend');
+    const error = document.getElementById('phaseSkipError');
+    const text = input ? input.value.trim() : '';
+    if (!text) {
+        if (error) error.textContent = 'Enter a note for the model.';
+        return;
+    }
+    if (phaseSkipGen == null || !phaseSkipKind) return;
+    if (button) button.disabled = true;
+    try {
+        const res = await apiFetch('/phase-skip', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ run_id: null, kind: phaseSkipKind, step: 'reason', generation: phaseSkipGen, text })
+        });
+        if (!res.ok) {
+            if (error) error.textContent = await res.text();
+            if (button) button.disabled = false;
+            return;
+        }
+        setActivityIcon('think');
+        closePhaseSkip();
+    } catch (e) {
+        if (error) error.textContent = e.message;
+        if (button) button.disabled = false;
+    }
+}
+function wirePhaseSkip() {
+    const skip = document.getElementById('runLaneSkip');
+    if (skip) skip.onclick = () => beginPhaseSkip(typeof activityIconMode === 'string' && activityIconMode === 'tool' ? 'wait' : 'think');
+    const send = document.getElementById('phaseSkipSend');
+    const stop = document.getElementById('phaseSkipStop');
+    if (send) send.onclick = () => submitPhaseSkip();
+    if (stop) stop.onclick = () => { closePhaseSkip(); stopRun(); };
+}
+wirePhaseSkip();
 document.getElementById('stopBtn').onclick = () => stopRun();
 function tick() {
     const s = getSession(runningSid || activeSid);

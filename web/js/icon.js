@@ -10,6 +10,60 @@
 let activityIconMode = 'idle';
 let iconFinishPending = false;      // 'done' requested mid-cycle
 let iconFinishTimer = null;
+let laneClockMode = '';            // 'think' or 'tool' while the clock is live
+let laneClockTimer = null;         // 1-second interval id
+let lanePhaseStarted = 0;           // epoch ms of the current phase
+let phaseSkipOpen = false;          // skip note modal is open
+function laneElapsedEl() { return document.getElementById('runLaneElapsed'); }
+function laneSkipEl() { return document.getElementById('runLaneSkip'); }
+function setPhaseSkipOpen(open) {
+    phaseSkipOpen = !!open;
+    const skip = laneSkipEl();
+    if (skip && skip.disabled !== undefined) skip.disabled = phaseSkipOpen;
+    paintLaneClock();
+}
+function skipLabel() {
+    return activityIconMode === 'tool' ? 'end-wait' : 'skip-thinking';
+}
+function paintLaneClock() {
+    const elapsed = laneElapsedEl();
+    const skip = laneSkipEl();
+    if (!elapsed || !skip) return;
+    const live = typeof runningSid !== 'undefined' && runningSid !== null;
+    const busy = activityIconMode === 'think' || activityIconMode === 'tool';
+    const show = live && busy;
+    const seconds = busy && lanePhaseStarted ? Math.max(0, Math.floor((Date.now() - lanePhaseStarted) / 1000)) : 0;
+    elapsed.textContent = show ? seconds + 's' : '';
+    elapsed.style.display = show ? '' : 'none';
+    skip.style.display = show ? '' : 'none';
+    skip.textContent = skipLabel();
+    skip.disabled = phaseSkipOpen;
+}
+function syncLaneClock() {
+    const elapsed = laneElapsedEl();
+    const skip = laneSkipEl();
+    if (!elapsed || !skip) return;
+    const now = Date.now();
+    const live = typeof runningSid !== 'undefined' && runningSid !== null;
+    const mode = live ? activityIconMode : '';
+    const busy = mode === 'think' || mode === 'tool';
+    if (busy && laneClockMode !== mode) {
+        laneClockMode = mode;
+        lanePhaseStarted = now;
+    } else if (!busy) {
+        laneClockMode = '';
+        lanePhaseStarted = 0;
+        if (laneClockTimer !== null && typeof clearInterval === 'function') {
+            clearInterval(laneClockTimer);
+            laneClockTimer = null;
+        }
+    }
+    paintLaneClock();
+    if (busy && laneClockTimer === null && typeof setInterval === 'function') {
+        laneClockTimer = setInterval(paintLaneClock, 1000);
+    }
+}
+
 // A real cycle ends on animationiteration. This only runs when that event
 // cannot fire. It stays a little past the slower CSS speed so the cycle
 // wins when the browser does report it.
@@ -50,6 +104,7 @@ function hideDeltaIcon() {
     img.classList.add('icon-hidden');
 }
 function notifyRunLane() {
+    syncLaneClock();
     if (typeof syncRunDock === 'function') syncRunDock();
 }
 function setActivityIcon(mode) {

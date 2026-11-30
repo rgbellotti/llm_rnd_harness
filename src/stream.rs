@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use tokio::sync::oneshot;
 
+use crate::phase::{PhaseGate, PhaseKind};
+
 use crate::{
     config::{
         AppState, ApprovalDecision, CUSTOM_TOOLS, ChunkTx, PendingApproval, comment_tag,
@@ -286,6 +288,7 @@ struct RunCtx {
     total_completion_tokens: u64,
     wall: std::time::Instant,
     tx: ChunkTx,
+    phase: PhaseGate,
 }
 
 /// Client went away mid-chain: leave a terminal history record instead of a
@@ -611,14 +614,106 @@ impl RunCtx {
         &mut self,
         closed: impl std::future::Future<Output = ()>,
         execution: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
+    ) -> PhaseRace<T> {
+        self.phase.enter(PhaseKind::Tool);
+        tokio::pin!(closed);
+        tokio::pin!(execution);
         tokio::select! {
-            _ = closed => {
+            biased;
+            began = self.phase.poll_begin() => {
+                if !began {
+                    self.phase.leave();
+                    self.abort("Client disconnected — run aborted.").await;
+                    return PhaseRace::Stopped;
+                }
+                let Some(text) = self.take_skip_reason().await else {
+                    return PhaseRace::Stopped;
+                };
+                self.phase.leave();
+                PhaseRace::Ended(text)
+            }
+            _ = &mut closed => {
+                self.phase.leave();
+                self.abort("Client disconnected — run aborted.").await;
+                PhaseRace::Stopped
+            }
+            output = &mut execution => {
+                self.phase.leave();
+                PhaseRace::Done(output)
+            }
+        }
+    }
+
+    async fn take_skip_reason(&mut self) -> Option<String> {
+        tokio::select! {
+            biased;
+            _ = self.tx.closed() => {
                 self.abort("Client disconnected — run aborted.").await;
                 None
             }
-            output = execution => Some(output),
+            reason = self.phase.wait_reason() => reason,
         }
+    }
+
+    /// Race a future while the current phase is already entered. On a
+    /// matching skip, leave the phase and return the note.
+    async fn race_current<T>(&mut self, future: impl std::future::Future<Output = T>) -> PhaseRace<T> {
+        let mut future = std::pin::pin!(future);
+        let tx = self.tx.clone();
+        let conn = async move { let _ = tx.closed().await; };
+        tokio::pin!(conn);
+        let result = tokio::select! {
+            biased;
+            began = self.phase.poll_begin() => {
+                if !began {
+                    self.abort("Phase gate closed — run aborted.").await;
+                    PhaseRace::Stopped
+                } else if let Some(text) = self.take_skip_reason().await {
+                    PhaseRace::Ended(text)
+                } else {
+                    PhaseRace::Stopped
+                }
+            }
+            _ = &mut conn => {
+                self.abort("Client disconnected — run aborted.").await;
+                PhaseRace::Stopped
+            }
+            output = &mut future => PhaseRace::Done(output),
+        };
+        if !matches!(result, PhaseRace::Done(_)) {
+            self.phase.leave();
+        }
+        result
+    }
+
+    async fn submit_phase_skip(
+        &mut self,
+        name: &str,
+        call_idx: usize,
+        call_ids: &[String],
+        messages: &mut Vec<Turn>,
+        reason: String,
+    ) -> bool {
+        let output = interrupt_text(&reason);
+        self.record(
+            "tool_result",
+            tool_record_payload(name, &output, 0, None),
+        )
+        .await;
+        if !self
+            .emit(&StreamEvent::ToolResult {
+                round: self.round,
+                name: name.to_string(),
+                duration_ms: 0,
+                output: output.clone(),
+                exit_code: None,
+            })
+            .await
+        {
+            return false;
+        }
+        messages.push(tool_turn(name, output, Some(call_ids[call_idx].clone())));
+        true
     }
 
     /// The shared tail of every reviewed capture tool: the capture is
@@ -916,6 +1011,18 @@ struct Turn {
     tool_call_ids: Vec<String>,
     images: Vec<TurnImage>,
 }
+
+/// Outcome of a phase-gated race used across the stream and tool loop.
+enum PhaseRace<T> {
+    Done(T),
+    /// The client disconnected; the run is already finalized.
+    Stopped,
+    /// The person ended this phase with a note.
+    Ended(String),
+}
+
+type InferenceStream =
+    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<InferenceChunk, ()>> + Send>>;
 
 /// One provider delta, normalized so the tool loop does not care which
 /// API produced it.
@@ -1593,13 +1700,14 @@ pub(crate) async fn run_tool_loop(
         .await;
     let mut ctx = RunCtx {
         state,
-        run_id,
+        run_id: run_id.clone(),
         hseq,
         round: 0,
         total_prompt_tokens: 0,
         total_completion_tokens: 0,
         wall,
         tx,
+        phase: PhaseGate::register(&run_id),
     };
     // The loop keeps a shared clone for its own reads; the mutable
     // bookkeeping (hseq, round, totals) lives only in ctx. A second
@@ -1755,7 +1863,9 @@ pub(crate) async fn run_tool_loop(
         // Models without thinking support get one retry with it disabled.
         // Chat Completions providers always reason; `reasoning_effort`
         // sets how long that trace is.
-        let provider_stream = if using_chat {
+        ctx.phase.enter(PhaseKind::Think);
+        let mut skipped_reason: Option<String> = None;
+        let provider_stream: Result<InferenceStream, String> = if using_chat {
             match crate::providers::chat_completions::require_key(spec) {
                 Ok(key) => {
                     let body = crate::providers::chat_completions::request_body(
@@ -1765,35 +1875,50 @@ pub(crate) async fn run_tool_loop(
                         &tools,
                         &reasoning_effort,
                     );
-                    crate::providers::chat_completions::stream_chat(
-                        spec,
-                        &key,
-                        &body,
-                        Some(ctx.run_id.as_str()),
-                    )
-                    .await
-                    .map(|stream| {
-                        Box::pin(stream.map(|item| item.map(InferenceChunk::from_chat_piece)))
-                            as std::pin::Pin<
-                                Box<
-                                    dyn tokio_stream::Stream<Item = Result<InferenceChunk, ()>>
-                                        + Send,
-                                >,
-                            >
-                    })
+                    let run_id = ctx.run_id.clone();
+                    let connect = async move {
+                        crate::providers::chat_completions::stream_chat(
+                            spec,
+                            &key,
+                            &body,
+                            Some(run_id.as_str()),
+                        )
+                        .await
+                        .map(|stream| {
+                            Box::pin(
+                                stream.map(|item| item.map(InferenceChunk::from_chat_piece)),
+                            ) as InferenceStream
+                        })
+                    };
+                    match ctx.race_current(connect).await {
+                        PhaseRace::Done(result) => result,
+                        PhaseRace::Stopped => return,
+                        PhaseRace::Ended(reason) => {
+                            skipped_reason = Some(reason);
+                            Err(String::new())
+                        }
+                    }
                 }
                 Err(error) => Err(error),
             }
         } else {
             let body = chat_request_body(&model, &outbound, &tools, think_enabled, true);
-            crate::providers::ollama::send_chat_stream(&ollama, &body)
-                .await
-                .map(|stream| {
-                    Box::pin(stream.map(|item| item.map(InferenceChunk::from_ollama)))
-                        as std::pin::Pin<
-                            Box<dyn tokio_stream::Stream<Item = Result<InferenceChunk, ()>> + Send>,
-                        >
-                })
+            let connect = async {
+                crate::providers::ollama::send_chat_stream(&ollama, &body)
+                    .await
+                    .map(|stream| {
+                        Box::pin(stream.map(|item| item.map(InferenceChunk::from_ollama)))
+                            as InferenceStream
+                    })
+            };
+            match ctx.race_current(connect).await {
+                PhaseRace::Done(result) => result,
+                PhaseRace::Stopped => return,
+                PhaseRace::Ended(reason) => {
+                    skipped_reason = Some(reason);
+                    Err(String::new())
+                }
+            }
         };
 
         // --- Inner stream: provider deltas -> browser deltas ---
@@ -1811,15 +1936,20 @@ pub(crate) async fn run_tool_loop(
 
         match provider_stream {
             Ok(mut stream) => {
-                while let Some(item) = stream.next().await {
-                    let chunk = match item {
-                        Ok(c) => c,
-                        Err(_) => {
-                            stream_failed = Some(if using_chat {
-                                format!("{} stream read error", spec.display)
-                            } else {
-                                "Ollama stream read error".to_string()
-                            });
+                while skipped_reason.is_none() {
+                    let poll = async {
+                        match stream.next().await {
+                            Some(Ok(chunk)) => Some(chunk),
+                            Some(Err(_)) => None,
+                            None => None,
+                        }
+                    };
+                    let chunk = match ctx.race_current(poll).await {
+                        PhaseRace::Done(Some(chunk)) => chunk,
+                        PhaseRace::Done(None) => break,
+                        PhaseRace::Stopped => return,
+                        PhaseRace::Ended(reason) => {
+                            skipped_reason = Some(reason);
                             break;
                         }
                     };
@@ -1919,7 +2049,8 @@ pub(crate) async fn run_tool_loop(
         // A failed cloud round must not fall through to the local daemon
         // under a cloud model name. Ollama still gets one non-streaming
         // retry below.
-        if using_chat
+        if skipped_reason.is_none()
+            && using_chat
             && content_acc.is_empty()
             && thinking_acc.is_empty()
             && tool_calls.is_empty()
@@ -1952,7 +2083,8 @@ pub(crate) async fn run_tool_loop(
 
         // Fallback: if streaming setup failed (or yielded nothing) try one
         // non-streaming call so cloud proxies without stream support still work.
-        if !using_chat
+        if skipped_reason.is_none()
+            && !using_chat
             && content_acc.is_empty()
             && thinking_acc.is_empty()
             && tool_calls.is_empty()
@@ -2068,6 +2200,27 @@ pub(crate) async fn run_tool_loop(
                 serde_json::json!({ "text": content_acc.clone() }),
             )
             .await;
+        }
+
+        if skipped_reason.is_some() {
+            let reason = skipped_reason.take().unwrap_or_default();
+            let mut assistant = ChatMessage::assistant(content_acc.clone());
+            if !thinking_acc.is_empty() {
+                assistant.thinking = Some(thinking_acc.clone());
+            }
+            messages.push(turn(assistant));
+            messages.push(turn(ChatMessage::user(crate::model_voice::thinking_skipped(
+                &reason,
+            ))));
+            let notice = format!(
+                "Thinking ended before it finished. Note sent to the model: {reason}"
+            );
+            ctx.record("notice", serde_json::json!({ "message": notice.clone() }))
+                .await;
+            if !ctx.emit(&StreamEvent::Notice { message: notice }).await {
+                return;
+            }
+            continue;
         }
 
         if let Some(fd) = final_data.as_ref() {
@@ -2674,11 +2827,17 @@ pub(crate) async fn run_tool_loop(
                 .await;
                 match request {
                     crate::config::ReviewRequest::Web(request) => {
-                        let Some(execution) = ctx
+                        let execution = match ctx
                             .execute_call(tx_conn.closed(), request.execute(&state.web_runner))
                             .await
-                        else {
-                            return;
+                        {
+                            PhaseRace::Done(execution) => execution,
+                            PhaseRace::Stopped => return,
+                            PhaseRace::Ended(text) => {
+                                ctx.submit_phase_skip(&name, call_idx, &call_ids, &mut messages, text)
+                                    .await;
+                                continue;
+                            }
                         };
                         web_duration_ms = execution.duration_ms;
                         // Fetch stderr stays on the review payload's own
@@ -2737,10 +2896,15 @@ pub(crate) async fn run_tool_loop(
                         fetch_stage = Some(stage);
                     }
                     crate::config::ReviewRequest::Pdf(request) => {
-                        let Some(execution) =
-                            ctx.execute_call(tx_conn.closed(), request.execute()).await
-                        else {
-                            return;
+                        let execution = match ctx.execute_call(tx_conn.closed(), request.execute()).await
+                        {
+                            PhaseRace::Done(execution) => execution,
+                            PhaseRace::Stopped => return,
+                            PhaseRace::Ended(text) => {
+                                ctx.submit_phase_skip(&name, call_idx, &call_ids, &mut messages, text)
+                                    .await;
+                                continue;
+                            }
                         };
                         web_duration_ms = execution.duration_ms;
                         if request.mode == "info" {
@@ -2790,11 +2954,17 @@ pub(crate) async fn run_tool_loop(
                         }
                     }
                     crate::config::ReviewRequest::Rag(request) => {
-                        let Some(execution) = ctx
+                        let execution = match ctx
                             .execute_call(tx_conn.closed(), request.execute(&state.ollama))
                             .await
-                        else {
-                            return;
+                        {
+                            PhaseRace::Done(execution) => execution,
+                            PhaseRace::Stopped => return,
+                            PhaseRace::Ended(text) => {
+                                ctx.submit_phase_skip(&name, call_idx, &call_ids, &mut messages, text)
+                                    .await;
+                                continue;
+                            }
                         };
                         web_duration_ms = execution.duration_ms;
                         if request.has_reviewable_text(&execution) {
@@ -2935,12 +3105,33 @@ pub(crate) async fn run_tool_loop(
                                     // await. Disconnect drops the capture, which
                                     // kills the process group. Stop run aborts
                                     // the task and does the same.
-                                    let captured = tokio::select! {
-                                        _ = tx_conn.closed() => { return; }
-                                        captured = crate::tools::run_cmd::capture_approved(
-                                            command.clone(),
-                                            timeout,
-                                        ) => captured,
+                                    let captured = match ctx
+                                        .execute_call(
+                                            tx_conn.closed(),
+                                            crate::tools::run_cmd::capture_approved(
+                                                command.clone(),
+                                                timeout,
+                                            ),
+                                        )
+                                        .await
+                                    {
+                                        PhaseRace::Done(captured) => captured,
+                                        PhaseRace::Stopped => return,
+                                        PhaseRace::Ended(text) => {
+                                            if !ctx
+                                                .submit_phase_skip(
+                                                    &name,
+                                                    call_idx,
+                                                    &call_ids,
+                                                    &mut messages,
+                                                    text,
+                                                )
+                                                .await
+                                            {
+                                                return;
+                                            }
+                                            continue;
+                                        }
                                     };
                                     // The note explains the adjustment. The
                                     // shell already finished without it.
@@ -3022,13 +3213,64 @@ pub(crate) async fn run_tool_loop(
                                 Err(e) => format!("Failed to parse tool arguments: {e}"),
                             }
                         } else if name == crate::tools::project_mem::TOOL_NAME {
-                            crate::tools::project_mem::execute(&state.memory, &args).await
+                            let raced = match ctx
+                                .execute_call(
+                                    tx_conn.closed(),
+                                    crate::tools::project_mem::execute(&state.memory, &args),
+                                )
+                                .await
+                            {
+                                PhaseRace::Done(text) => text,
+                                PhaseRace::Stopped => return,
+                                PhaseRace::Ended(text) => {
+                                    if !ctx
+                                        .submit_phase_skip(
+                                            &name,
+                                            call_idx,
+                                            &call_ids,
+                                            &mut messages,
+                                            text,
+                                        )
+                                        .await
+                                    {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                            };
+                            raced
                         } else if let Some(spec) = custom_spec {
                             match expand_argv(&spec.argv, &args) {
                                 Ok(argv) => {
-                                    let captured = run_custom_tool(&spec, argv).await;
-                                    shell_exit = captured.exit_code;
-                                    captured.text
+                                    let raced = match ctx
+                                        .execute_call(
+                                            tx_conn.closed(),
+                                            run_custom_tool(&spec, argv),
+                                        )
+                                        .await
+                                    {
+                                        PhaseRace::Done(captured) => {
+                                            shell_exit = captured.exit_code;
+                                            captured.text
+                                        }
+                                        PhaseRace::Stopped => return,
+                                        PhaseRace::Ended(text) => {
+                                            if !ctx
+                                                .submit_phase_skip(
+                                                    &name,
+                                                    call_idx,
+                                                    &call_ids,
+                                                    &mut messages,
+                                                    text,
+                                                )
+                                                .await
+                                            {
+                                                return;
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    raced
                                 }
                                 Err(e) => format!("Failed to expand argv for tool '{name}': {e}"),
                             }

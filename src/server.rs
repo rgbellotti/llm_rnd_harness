@@ -558,6 +558,190 @@ pub(crate) async fn stop_handler(
     (StatusCode::OK, "stopped".to_string()).into_response()
 }
 
+/// Cap for the note that replaces an ended wait or a skipped thinking block.
+const PHASE_SKIP_TEXT_MAX: usize = 16 * 1024;
+const PHASE_SKIP_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Deserialize)]
+pub(crate) struct PhaseSkipRequest {
+    /// Omit to target the single in-flight run.
+    #[serde(default)]
+    pub(crate) run_id: Option<String>,
+    /// `wait` ends the tool execution. `think` ends the provider stream.
+    pub(crate) kind: String,
+    /// `begin` cancels the phase and parks the run. `reason` delivers the note.
+    pub(crate) step: String,
+    #[serde(default)]
+    pub(crate) generation: Option<u64>,
+    #[serde(default)]
+    pub(crate) text: Option<String>,
+}
+
+fn phase_kind_for(kind: &str) -> Option<crate::phase::PhaseKind> {
+    match kind {
+        "wait" => Some(crate::phase::PhaseKind::Tool),
+        "think" => Some(crate::phase::PhaseKind::Think),
+        _ => None,
+    }
+}
+
+async fn phase_run_id(
+    state: &AppState,
+    requested: Option<String>,
+) -> Result<String, (StatusCode, String)> {
+    if let Some(id) = requested.filter(|id| !id.trim().is_empty()) {
+        if state.runs.lock().await.contains_key(id.trim()) {
+            return Ok(id.trim().to_string());
+        }
+        return Err((
+            StatusCode::NOT_FOUND,
+            "No run in flight with that id.".to_string(),
+        ));
+    }
+    let runs = state.runs.lock().await;
+    match runs.len() {
+        1 => Ok(runs.keys().next().expect("one run").clone()),
+        0 => Err((
+            StatusCode::NOT_FOUND,
+            "No run is in flight.".to_string(),
+        )),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "Name the run to skip.".to_string(),
+        )),
+    }
+}
+
+/// End the current thinking block or tool wait, then accept the note that
+/// continues the run. Does not abort the chain. Stop still does that.
+pub(crate) async fn phase_skip_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<PhaseSkipRequest>,
+) -> impl IntoResponse {
+    let Some(kind) = phase_kind_for(payload.kind.trim()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Kind must be wait or think.".to_string(),
+        )
+            .into_response();
+    };
+    let run_id = match phase_run_id(&state, payload.run_id).await {
+        Ok(id) => id,
+        Err((status, message)) => return (status, message).into_response(),
+    };
+    let Some(slot) = crate::phase::slot_for(&run_id) else {
+        return (
+            StatusCode::CONFLICT,
+            "Not in a cancellable phase.".to_string(),
+        )
+            .into_response();
+    };
+    let snap = *slot
+        .published
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    match payload.step.trim() {
+        "begin" => {
+            if snap.kind != kind {
+                return (
+                    StatusCode::CONFLICT,
+                    "That phase already finished.".to_string(),
+                )
+                    .into_response();
+            }
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if slot
+                .tx
+                .try_send(crate::phase::PhaseMsg::Begin {
+                    generation: snap.generation,
+                    kind,
+                    ack: ack_tx,
+                })
+                .is_err()
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    "A skip is already pending.".to_string(),
+                )
+                    .into_response();
+            }
+            match tokio::time::timeout(PHASE_SKIP_ACK_WAIT, ack_rx).await {
+                Ok(Ok(true)) => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "generation": snap.generation })),
+                )
+                    .into_response(),
+                _ => (
+                    StatusCode::CONFLICT,
+                    "That phase already finished.".to_string(),
+                )
+                    .into_response(),
+            }
+        }
+        "reason" => {
+            let Some(generation) = payload.generation else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Missing phase generation.".to_string(),
+                )
+                    .into_response();
+            };
+            let text = payload.text.unwrap_or_default();
+            let text = text.trim();
+            if text.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Enter a note for the model.".to_string(),
+                )
+                    .into_response();
+            }
+            if text.len() > PHASE_SKIP_TEXT_MAX {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Note is too long.".to_string(),
+                )
+                    .into_response();
+            }
+            if snap.kind != kind || snap.generation != generation {
+                return (
+                    StatusCode::CONFLICT,
+                    "That note is no longer expected.".to_string(),
+                )
+                    .into_response();
+            }
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if slot
+                .tx
+                .try_send(crate::phase::PhaseMsg::Reason {
+                    generation,
+                    text: text.to_string(),
+                    ack: ack_tx,
+                })
+                .is_err()
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    "That note is no longer expected.".to_string(),
+                )
+                    .into_response();
+            }
+            match tokio::time::timeout(PHASE_SKIP_ACK_WAIT, ack_rx).await {
+                Ok(Ok(true)) => (StatusCode::OK, "ok".to_string()).into_response(),
+                _ => (
+                    StatusCode::CONFLICT,
+                    "That note is no longer expected.".to_string(),
+                )
+                    .into_response(),
+            }
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            "Step must be begin or reason.".to_string(),
+        )
+            .into_response(),
+    }
+}
+
 /// `GET /history` — the recorded sessions, newest first. `?limit=N` caps
 /// the list at the N newest runs; the default is unbounded, because
 /// export and continue always page over the full list.

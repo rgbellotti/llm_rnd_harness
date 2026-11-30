@@ -297,6 +297,7 @@ function syncRunDock() {
         const note = document.getElementById('runLaneNote');
         if (note) note.textContent = laneText;
     }
+    if (typeof syncLaneClock === 'function') syncLaneClock();
     syncApprovalDock();
 }
 function syncApprovalDock() {

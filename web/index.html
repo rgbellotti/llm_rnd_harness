@@ -35,7 +35,7 @@
     </script>
 </head>
 <body>
-    <div id="runLane"><p id="runLaneNote"><svg id="deltaIcon" class="delta-icon" viewBox="-0.19 6.48 100.38 100.38" aria-hidden="true"><g class="wheel-spin"><g class="y-axis-spin"><polygon points="50,10.48 90,79.76 10,79.76" fill="#22caa7" fill-opacity="0.35" stroke="#22caa7" stroke-width="8" stroke-linejoin="round"/></g></g></svg><span id="runLaneText">Thinking...</span></p></div>
+    <div id="runLane"><p id="runLaneNote"><svg id="deltaIcon" class="delta-icon" viewBox="-0.19 6.48 100.38 100.38" aria-hidden="true"><g class="wheel-spin"><g class="y-axis-spin"><polygon points="50,10.48 90,79.76 10,79.76" fill="#22caa7" fill-opacity="0.35" stroke="#22caa7" stroke-width="8" stroke-linejoin="round"/></g></g></svg><span id="runLaneText">Thinking...</span><span id="runLaneElapsed" class="run-lane-elapsed" style="display: none;"></span><button id="runLaneSkip" class="run-lane-skip" type="button" style="display: none;">skip-thinking</button></p></div>
     <div id="controlDashboard">
     <div class="model-row">
         <p class="model-line">Model: <button id="modelToggle" class="model-toggle" type="button" aria-haspopup="true" aria-expanded="false" title="Switch model (available while no run is in flight)">{MODEL}</button> · Streams per-round deltas + thinking outputs</p>
@@ -207,6 +207,18 @@
             <div class="modal-actions">
                 <button id="clearConfirm" class="btn-accept" type="button">Yes, clear it</button>
                 <button id="clearCancel" class="btn-redirect" type="button">Cancel</button>
+            </div>
+        </div>
+    </div>
+    <div id="phaseSkipOverlay" class="modal-overlay" style="display: none;">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="phaseSkipTitle">
+            <h2 id="phaseSkipTitle">Send a note to the model</h2>
+            <p id="phaseSkipHint" class="hint">The current work was ended before it finished. The note below is sent to the model and the run continues.</p>
+            <textarea id="phaseSkipReason" spellcheck="true" aria-label="Reason for ending the wait"></textarea>
+            <p id="phaseSkipError" class="modal-error"></p>
+            <div class="modal-actions">
+                <button id="phaseSkipSend" class="btn-accept" type="button">Send to model</button>
+                <button id="phaseSkipStop" class="btn-stop" type="button">Stop run</button>
             </div>
         </div>
     </div>

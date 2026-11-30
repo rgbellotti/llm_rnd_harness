@@ -65,6 +65,8 @@ pub(crate) const PROTOCOL_CORRECTION: &str = "Your previous response put a tool-
 
 pub(crate) const TOOL_CALL_INTERRUPT: &str = "== Tool Call Interrupt ==\nThe previous tool call was intercepted by a new directive.\nHere are the updated instructions from the user:\n{directive}\n== Continuing with updated instructions ==\n";
 
+pub(crate) const THINKING_SKIPPED: &str = "== Thinking Skipped ==\nThe previous thinking block was ended before it finished.\nHere is why:\n{directive}\n== Continuing with updated instructions ==\n";
+
 pub(crate) const PDF_NO_EXTRACTABLE_TEXT: &str = "No extractable text — this looks like a scanned/image PDF. Try OCR (e.g. tesseract via run_cmd) if a text layer matters.";
 
 pub(crate) const ASK_USER_DESCRIPTION: &str = "Quick pause to ask the user clarifying questions or present a note/risk with a decision. Use when additional information is needed from the user, or if the user should be notified. Provide concise choices and mark at most one recommended choice per question. Each option is an object with a label. The harness automatically adds an Other choice with a literal text field and a Stop run button. \"other\" and any labels that begin with \"other\" are reserved, in any case. No choice is auto-selected. User answers are returned in this same session. For alerts/notes, include the information in message and ask how to proceed (for example acknowledge/continue or reconsider).";
@@ -146,6 +148,10 @@ pub(crate) fn render_role(
 /// The person's directive is included even when the template drops `{directive}`.
 pub(crate) fn tool_call_interrupt(directive: &str) -> String {
     fill_directive(TOOL_CALL_INTERRUPT, directive)
+}
+
+pub(crate) fn thinking_skipped(directive: &str) -> String {
+    fill_directive(THINKING_SKIPPED, directive)
 }
 
 fn fill_directive(template: &str, directive: &str) -> String {
@@ -266,5 +272,13 @@ mod tests {
         let rewritten = fill_directive("The call was stopped.", "KEEP-DIRECTIVE-9f3a");
         assert!(rewritten.contains("The call was stopped."));
         assert!(rewritten.contains("KEEP-DIRECTIVE-9f3a"));
+    }
+
+    #[test]
+    fn a_skipped_thinking_block_includes_the_persons_note() {
+        let spoken = thinking_skipped("  KEEP-SKIP-9f3a  ");
+        assert!(spoken.contains("KEEP-SKIP-9f3a"));
+        assert!(spoken.contains("Thinking Skipped"));
+        assert!(!spoken.contains("{directive}"));
     }
 }

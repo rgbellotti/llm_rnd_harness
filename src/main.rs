@@ -23,7 +23,7 @@
 //!   endpoint, key, wire behaviors), the shared Chat Completions client,
 //!   and the Ollama transport.
 //! - [`stream`] — NDJSON protocol and the tool-calling loop.
-//! - [`server`] — HTTP handlers (`/generate`, `/approve`, `/stop`, `/model`, `/config`).
+//! - [`server`] — HTTP handlers (`/generate`, `/approve`, `/stop`, `/phase-skip`, `/model`, `/config`).
 mod auth;
 mod config;
 mod context_budget;
@@ -38,6 +38,7 @@ mod memory;
 mod model_voice;
 mod models;
 mod page;
+mod phase;
 mod providers;
 mod server;
 mod state;
@@ -70,7 +71,7 @@ use server::{
     decision_model_handler, default_model_handler, diff_handler, generate_handler,
     history_delete_handler, history_event_handler, history_get_handler, history_list_handler,
     history_page_handler, history_rounds_handler, model_handler, reasoning_effort_handler,
-    render_handler, role_handler, stop_handler, tools_handler,
+    phase_skip_handler, render_handler, role_handler, stop_handler, tools_handler,
 };
 use tools::registry::load_custom_tools;
 
@@ -356,6 +357,7 @@ async fn async_main() {
             post(diff_handler).layer(axum::extract::DefaultBodyLimit::max(DIFF_BODY_LIMIT_BYTES)),
         )
         .route("/stop", post(stop_handler))
+        .route("/phase-skip", post(phase_skip_handler))
         .route("/context-window", get(context_window_handler))
         .route("/model", post(model_handler))
         .route("/default-model", post(default_model_handler))

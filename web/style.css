@@ -675,6 +675,7 @@
         .modal p.hint { font-size: 0.8rem; color: var(--h-hint, #8a9ab0); font-family: system-ui, sans-serif; margin: 0.3rem 0 0.6rem 0; flex-shrink: 0; }
         .modal pre { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; background: var(--h-inset, #0a1a28); color: var(--h-text, #aaaa77); border-left: 3px solid var(--h-tool-edge, #4a6a8a); padding: 0.5rem 0.7rem; margin: 0.5rem 0; font-size: 0.85rem; overflow-x: hidden; overflow-y: auto; min-width: 0; max-width: 100%; min-height: 0; flex: 1 1 auto; overscroll-behavior: contain; }
         .modal textarea { width: 100%; max-width: 100%; min-width: 0; min-height: 70px; max-height: 20vh; overflow-x: hidden; overflow-y: auto; overflow-wrap: anywhere; word-break: break-word; white-space: pre-wrap; box-sizing: border-box; background: var(--h-inset, #0a1a28); color: var(--h-text, #aaaa77); border: 1px solid var(--h-border, #334455); border-radius: 4px; font-family: ui-monospace, monospace; font-size: 0.85rem; padding: calc(0.5rem + 1.4em) 0.5rem 0.5rem; flex-shrink: 0; overscroll-behavior: contain; }
+        #phaseSkipReason { min-height: 8rem; max-height: 30vh; padding: 0.5rem; }
         .modal-actions { display: flex; gap: 0.6rem; margin-top: 0.7rem; flex-wrap: wrap; flex-shrink: 0; }
         .modal-actions button { margin: 0; }
         .btn-accept { border: 1px solid var(--h-tool-result, #6a8a4a); }
@@ -949,7 +950,10 @@
            left half. With no dialog open, the left half is a blank lane.
            Narrower screens keep the centered dialog. */
         #runLane { display: none; }
-        #runLaneNote { display: inline-flex; align-items: center; justify-content: center; gap: 0.45em; color: var(--h-cloud, #7d8b99); font-family: system-ui, sans-serif; font-size: 0.95rem; line-height: 1.4; margin: 0; text-align: center; }
+        #runLaneNote { display: inline-flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 0.45em; color: var(--h-cloud, #7d8b99); font-family: system-ui, sans-serif; font-size: 0.95rem; line-height: 1.4; margin: 0; text-align: center; }
+        #runLaneElapsed { color: rgba(34, 202, 167, 0.72); font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; font-size: 0.92em; white-space: nowrap; }
+        #runLaneSkip { color: rgba(34, 202, 167, 0.85); background: none; border: none; padding: 0; margin: 0; font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; pointer-events: auto; }
+        #runLaneSkip:disabled { opacity: 0.5; cursor: not-allowed; }
         /* Narrow screens pin the same Thinking / Waiting line to the bottom
            of the viewport for the whole run. The extra padding lets the
            last round sit just above that line when the page is scrolled
