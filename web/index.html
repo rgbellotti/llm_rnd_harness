@@ -213,11 +213,12 @@
     <div id="phaseSkipOverlay" class="modal-overlay" style="display: none;">
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="phaseSkipTitle">
             <h2 id="phaseSkipTitle">Send a note to the model</h2>
-            <p id="phaseSkipHint" class="hint">The current work was ended before it finished. The note below is sent to the model and the run continues.</p>
+            <p id="phaseSkipHint" class="hint">End this phase early and send the note to the model, or go back and let it keep running.</p>
             <textarea id="phaseSkipReason" spellcheck="true" aria-label="Reason for ending the wait"></textarea>
             <p id="phaseSkipError" class="modal-error"></p>
             <div class="modal-actions">
                 <button id="phaseSkipSend" class="btn-accept" type="button">Send to model</button>
+                <button id="phaseSkipBack" class="btn-redirect" type="button">Return to thinking</button>
                 <button id="phaseSkipStop" class="btn-stop" type="button">Stop run</button>
             </div>
         </div>
