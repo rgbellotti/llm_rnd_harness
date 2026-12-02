@@ -119,9 +119,13 @@ function fieldForProperty(name, spec) {
     if (name === 'path'
         && toolTestState.tool === 'write_file'
         && toolTestState.values[name] === undefined
-        && cachedConfig && typeof cachedConfig.workspace_dir === 'string'
-        && cachedConfig.workspace_dir) {
-        input.value = cachedConfig.workspace_dir.replace(/\/+$/, '') + '/';
+        && cachedConfig) {
+        const aimed = (typeof cachedConfig.workspace_env === 'string' && cachedConfig.workspace_env)
+            ? cachedConfig.workspace_env
+            : cachedConfig.workspace_dir;
+        if (typeof aimed === 'string' && aimed) {
+            input.value = aimed.replace(/\/+$/, '') + '/';
+        }
     }
     if (toolTestState.values[name] !== undefined) input.value = toolTestState.values[name];
     wrap.appendChild(input);

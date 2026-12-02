@@ -361,16 +361,11 @@ fn validate_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Relative paths resolve against the workspace; `../` and absolute paths
-/// are allowed (run_cmd runs anywhere too), and the preview note always
+/// Relative paths resolve against the selected workspace; `../` and absolute
+/// paths are allowed (run_cmd runs anywhere too), and the preview note always
 /// states the resolved location.
 fn resolve_path(path: &str) -> PathBuf {
-    let as_path = Path::new(path);
-    if as_path.is_absolute() {
-        as_path.to_path_buf()
-    } else {
-        crate::config::WORKSPACE_DIR.as_path().join(as_path)
-    }
+    crate::config::resolve_workspace_path(path)
 }
 
 /// Read the current text of the target. `Ok(None)` when it does not

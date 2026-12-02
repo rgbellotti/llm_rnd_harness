@@ -418,12 +418,22 @@ active gets a "busy" message instead of interleaving runs.
 
 ## Work directory
 
-The **work** button on the dashboard opens a pane that prints the workspace
-directory: the root's own files first (a download dropped into the harness
-directory surfaces immediately at the top), then the subdirectories fanned
-out beneath — six path levels deep, dot entries and the tail of a very
-large tree capped for readability. Right-click collapse/expand follows
-those six levels, three directory layers further than the old cap.
+The **work** button on the dashboard opens a pane that prints the selected
+workspace directory: the root's own files first (a download dropped into
+that directory surfaces immediately at the top), then the subdirectories
+fanned out beneath — nine path levels deep, dot entries and the tail of a
+very large tree capped for readability. Right-click collapse/expand follows
+those nine levels. Names at one level are listed before any of them are
+descended, so a deep first folder does not hide later siblings. The listing
+is read when the pane opens, not at startup.
+
+Config's **Workspace environment** field is that directory. It is saved
+beside history (`~/.local/share/harness/workspace.json`, or under
+`XDG_DATA_HOME`) and restored on the next launch, so the harness can be
+aimed at a different project without relaunching from that directory.
+**Harness root** sets it back to the launch directory. The path must be an
+existing directory. Relative tool paths and `run_cmd` start there; the web
+tool and `*.rag.db` corpora stay registered from the harness root.
 
 The listing is one surface with two affordances:
 
@@ -1043,12 +1053,15 @@ line writes this launch's comment marker as `<user_comment>` so the
 ## Trust boundary
 
 `run_cmd` executes with your full user privileges, and its working directory
-is this repository. That means an approved command can modify tool code,
-custom-tool scripts, `web_tool/`, or the source tree. The history database
-is outside the workspace by default, so `git clean -fdx` in the repo does
-not delete it. A command can still reach that file by its absolute path.
-`*.rag.db` corpora stay in the workspace root; they are the search tools'
-input, not per-user session state. Treat the workspace as agent-writable:
+is the selected workspace (the harness root, this repository when launched
+from it, unless config aims it at another project). That means an approved
+command can modify whatever that directory contains, including tool code
+when the workspace is still the harness tree. The history database and the
+saved workspace choice live outside the workspace by default, so `git clean
+-fdx` in the repo does not delete them. A command can still reach those
+files by their absolute paths. `*.rag.db` corpora stay in the harness root;
+they are the search tools' input, not per-user session state. Treat the
+selected workspace as agent-writable:
 keep tool implementations in a trusted location outside it where possible,
 review commands before approving them, and restart after intentional tool
 updates. The harness snapshots

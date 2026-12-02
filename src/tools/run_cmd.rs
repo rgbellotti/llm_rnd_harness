@@ -96,10 +96,11 @@ async fn execute(command: String, timeout: Option<std::time::Duration>) -> Captu
     // runaway `yes` cannot grow the capture without limit.
 
     let start = Instant::now();
+    let cwd = crate::config::active_workspace_dir();
     let captured = crate::tools::capture::run_for(
         Path::new("bash"),
         &["-c".to_string(), command],
-        &crate::config::WORKSPACE_DIR,
+        &cwd,
         timeout,
         crate::config::MAX_TOOL_OUTPUT_BYTES,
     )

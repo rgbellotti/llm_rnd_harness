@@ -157,6 +157,13 @@ async function maybeRefreshWork(force) {
     }
 }
 
+function invalidateWorkListing() {
+    workListing = null;
+    workFetchedAt = 0;
+    collapsedWorkDirs.clear();
+    if (workActive) maybeRefreshWork(true);
+}
+
 function renderWorkListing(listing) {
     const note = document.getElementById('workNote');
     const tree = document.getElementById('workTree');
@@ -165,6 +172,12 @@ function renderWorkListing(listing) {
     if (rootEl) rootEl.textContent = String(listing.root || '');
     if (typeof tree.replaceChildren === 'function') tree.replaceChildren();
     else tree.textContent = '';
+    if (listing.error) {
+        if (note) note.textContent = String(listing.error);
+        const orderBtn = document.getElementById('workOrderBtn');
+        if (orderBtn) orderBtn.textContent = workOrder === 'dirs' ? 'dirs first' : 'files first';
+        return;
+    }
     const entries = Array.isArray(listing.entries) ? listing.entries : [];
     appendWorkEntries(tree, entries, '', 0);
     if (listing.truncated) {

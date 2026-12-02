@@ -1404,7 +1404,7 @@ fn chosen_path(
     )
 }
 
-fn path_is_inside_workspace(path: &Path, workspace: &Path) -> bool {
+pub(crate) fn path_is_inside_workspace(path: &Path, workspace: &Path) -> bool {
     let workspace = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());

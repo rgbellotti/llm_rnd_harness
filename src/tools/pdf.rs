@@ -419,12 +419,7 @@ fn assemble_pages(pages: Vec<(u32, String)>) -> (String, u32, Option<u32>) {
 }
 
 fn canonical_pdf_path(path: &str) -> Result<String, String> {
-    let candidate = Path::new(path);
-    let full = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        PathBuf::from(crate::config::WORKSPACE_DIR.as_path()).join(candidate)
-    };
+    let full = crate::config::resolve_workspace_path(path);
     let canonical =
         std::fs::canonicalize(&full).map_err(|e| format!("cannot read {full:?}: {e}"))?;
     let meta =
@@ -603,8 +598,21 @@ static POPPLER_SANDBOX: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     Some(canonical)
 });
 
+/// The sandbox binary is chosen once, then refused again if it sits inside
+/// the directory the person has aimed the harness at. That directory can
+/// change after the first lookup.
+fn poppler_sandbox() -> Option<PathBuf> {
+    let bwrap = POPPLER_SANDBOX.as_ref()?.clone();
+    let active = crate::config::active_workspace_dir();
+    if bwrap.starts_with(&active) || bwrap.starts_with(crate::config::WORKSPACE_DIR.as_path()) {
+        return None;
+    }
+    Some(bwrap)
+}
+
 async fn run_poppler(args: &[String], program: &Path) -> PopplerRun {
-    let (wrapped_program, wrapped_args) = match POPPLER_SANDBOX.as_ref() {
+    let sandbox = poppler_sandbox();
+    let (wrapped_program, wrapped_args) = match sandbox.as_ref() {
         Some(bwrap) => {
             let mut argv: Vec<String> = vec![
                 "--ro-bind".into(),

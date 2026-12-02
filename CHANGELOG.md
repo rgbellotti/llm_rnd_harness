@@ -8,6 +8,12 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ### Added
 
+- Config's workspace directory is saved by the harness and restored on the
+  next launch, so the harness can be aimed at another project. **Harness
+  root** sets it back to the launch directory. The work pane lists that
+  selected directory, and relative tool paths and shell commands start
+  there. The web tool and registered corpora stay with the harness root.
+
 - The Thinking / Waiting line now shows elapsed seconds, plus an
   **end-wait** link during tool waits and a **skip-thinking** link during
   thinking. Either ends only that phase, asks for a short note, and sends
@@ -37,10 +43,10 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ### Changed
 
-- The work pane lists six path levels instead of three, so right-click
-  collapse/expand reaches three more directory layers. The listing cap
-  rose with the depth so a deep first folder does not hide later root
-  entries.
+- The work pane lists nine path levels instead of six, so right-click
+  collapse/expand reaches three more directory layers. Names at a level
+  are listed before descent, and the listing cap rose with the depth, so
+  a deep first folder does not hide later siblings.
 
 - The config view no longer has **Review run_cmd output**. That checkbox
   duplicated the `run_cmd` **Tool Outputs** menu. Approve only still opens

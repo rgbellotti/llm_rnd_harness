@@ -147,7 +147,19 @@ async fn async_main() {
             );
         }
     }
-    println!("workspace: {}", config::workspace_dir_string());
+    if let Err(reason) = config::load_persisted_workspace() {
+        eprintln!("workspace: {reason}");
+    }
+    let active = config::active_workspace_dir();
+    if active.as_path() == config::WORKSPACE_DIR.as_path() {
+        println!("workspace: {}", config::workspace_dir_string());
+    } else {
+        println!(
+            "workspace: {} (harness root {})",
+            active.display(),
+            config::workspace_dir_string()
+        );
+    }
     let (rag_candidates, rag_skipped) = tools::rag::scan_catalog();
     for (file, reason) in &rag_skipped {
         eprintln!("rag: skipping {file}: {reason}");
@@ -260,6 +272,19 @@ async fn async_main() {
     }
     for message in &history_location.messages {
         println!("{message}");
+    }
+    let active = config::active_workspace_dir();
+    if active.as_path() != config::WORKSPACE_DIR.as_path()
+        && history::path_is_inside_workspace(&history_location.path, &active)
+        && !history_location
+            .messages
+            .iter()
+            .any(|message| message.contains("inside the workspace"))
+    {
+        println!(
+            "history: {} is inside the selected workspace. An approved shell command can delete it.",
+            history_location.path.display()
+        );
     }
     // Live model catalogs, once per launch, best-effort: each spec that
     // declares an endpoint is fetched (the Ollama daemon's cloud list

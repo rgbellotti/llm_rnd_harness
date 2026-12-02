@@ -949,9 +949,13 @@ struct ConfigResponse {
     comment_tag: String,
     /// None = no round cap (chains end when the model stops or the user stops).
     max_tool_rounds: Option<usize>,
+    /// Harness root: the launch directory. The reset control sends this
+    /// path back. It is not the directory the work pane lists when a
+    /// project is selected.
     workspace_dir: String,
-    /// Directory named in the workspace sentence. The launch directory
-    /// when the custom path is empty.
+    /// Directory the work pane lists and the role names. Relative tool
+    /// paths and shell commands start here. The launch directory when the
+    /// custom path is empty.
     workspace_env: String,
     /// When false, the workspace sentence is left off the role.
     workspace_env_enabled: bool,
@@ -1188,25 +1192,29 @@ pub(crate) struct WorkspaceListing {
     /// Absolute workspace path, shown and copyable as the pane's root.
     root: String,
     entries: Vec<WorkspaceEntry>,
-    /// True when the depth or entry cap stopped the walk early.
+    /// True when the entry cap stopped the walk early. The depth cap is
+    /// expected and is not reported here.
     truncated: bool,
+    /// Set when the selected directory cannot be read. Empty listings
+    /// without this field are genuinely empty directories.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
-/// Deepest path shown, counted in components: `a/b/c/d/e/f` is six.
+/// Deepest path shown, counted in components: `a/b/c/d/e/f/g/h/i` is nine.
 /// A directory at this depth is listed but not descended, so right-click
-/// collapse/expand reaches the five directory layers above it — three
-/// more than the old cap of three. Deeper directories appear as plain
-/// names a person opens on disk.
-const WORKSPACE_MAX_DEPTH: usize = 6;
+/// collapse/expand reaches the eight directory layers above it — three
+/// more than the previous cap of six. Deeper directories appear as plain
+/// names a person opens on disk. The walk is on demand when the pane
+/// opens, not at startup.
+const WORKSPACE_MAX_DEPTH: usize = 9;
 /// Total lines the walk may produce, bounding one request's filesystem
-/// work and the pane's size. The walk is depth-first, so a cap that fit
-/// three levels is spent inside the first deep folder once six levels
-/// are expanded and later root entries disappear. 8_000 covers a
-/// depth-six listing of this tree (about 5_400 non-dot names) with
-/// headroom and still stops a huge tree from stalling the pane. Dot
-/// entries (`.git`, editor caches) are skipped before the budget and
-/// never count against it.
-const WORKSPACE_MAX_ENTRIES: usize = 8_000;
+/// work and the pane's size. Names at a level are listed before any of
+/// them are descended, so a deep first folder cannot hide later siblings.
+/// 12_000 covers the three extra layers of a normal project tree and still
+/// stops a huge tree from stalling the pane. Dot entries (`.git`, editor
+/// caches) are skipped before the budget and never count against it.
+const WORKSPACE_MAX_ENTRIES: usize = 12_000;
 
 /// Read one directory level. Directories first, then files, each
 /// alphabetical. An unreadable level renders as nothing rather than an
@@ -1249,23 +1257,33 @@ fn walk_workspace(
     }
     let mut out = Vec::new();
     let mut truncated = false;
+    // List every sibling that fits before descending. A depth-first walk
+    // spent the whole budget inside the first deep folder and hid later
+    // root entries once the cap grew past three levels.
+    let mut pending_dirs: Vec<(usize, String)> = Vec::new();
     for (name, is_dir) in found {
         if *budget == 0 {
             truncated = true;
             break;
         }
         *budget -= 1;
-        let mut children = Vec::new();
-        if is_dir && depth < WORKSPACE_MAX_DEPTH {
-            let (kids, inner_truncated) = walk_workspace(&dir.join(&name), depth + 1, budget);
-            children = kids;
-            truncated = truncated || inner_truncated;
-        }
         out.push(WorkspaceEntry {
-            name,
+            name: name.clone(),
             dir: is_dir,
-            children,
+            children: Vec::new(),
         });
+        if is_dir && depth < WORKSPACE_MAX_DEPTH {
+            pending_dirs.push((out.len() - 1, name));
+        }
+    }
+    for (index, name) in pending_dirs {
+        if *budget == 0 {
+            truncated = true;
+            break;
+        }
+        let (kids, inner_truncated) = walk_workspace(&dir.join(&name), depth + 1, budget);
+        truncated = truncated || inner_truncated;
+        out[index].children = kids;
     }
     (out, truncated)
 }
@@ -1274,21 +1292,34 @@ fn walk_workspace(
 /// token auth as every other route. The caps bound the filesystem work
 /// so one request cannot stall the page on a huge tree.
 pub(crate) async fn workspace_handler() -> Json<WorkspaceListing> {
-    let root = crate::config::WORKSPACE_DIR.clone();
+    let root = crate::config::active_workspace_dir();
     let listing = tokio::task::spawn_blocking(move || {
+        if !root.is_dir() {
+            return WorkspaceListing {
+                root: root.to_string_lossy().into_owned(),
+                entries: Vec::new(),
+                truncated: false,
+                error: Some(
+                    "The selected workspace is not a readable directory. Set it back to the harness root in config."
+                        .to_string(),
+                ),
+            };
+        }
         let mut budget = WORKSPACE_MAX_ENTRIES;
         let (entries, truncated) = walk_workspace(&root, 1, &mut budget);
         WorkspaceListing {
             root: root.to_string_lossy().into_owned(),
             entries,
             truncated,
+            error: None,
         }
     })
     .await
     .unwrap_or_else(|_| WorkspaceListing {
-        root: crate::config::workspace_dir_string(),
+        root: crate::config::active_workspace_string(),
         entries: Vec::new(),
         truncated: false,
+        error: Some("The workspace listing failed.".to_string()),
     });
     Json(listing)
 }
@@ -1440,10 +1471,15 @@ pub(crate) async fn role_handler(
         Ok(template) => template,
         Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
     };
-    let workspace_env = match crate::config::normalize_workspace_env(&payload.workspace_env) {
+    let workspace_env = match crate::config::prepare_workspace_env(&payload.workspace_env) {
         Ok(path) => path,
         Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
     };
+    if let Err(message) =
+        crate::config::persist_workspace_choice(&workspace_env, payload.workspace_enabled)
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+    }
     let next = crate::config::RoleSettings {
         template,
         workspace_enabled: payload.workspace_enabled,
@@ -2506,13 +2542,23 @@ mod interaction_tests {
             .unwrap_or_else(|err| err.into_inner());
         let _restore = RestoreRole(crate::config::role_settings());
         let state = model_state().await;
+        let project = std::env::temp_dir().join(format!(
+            "harness-role-ws-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.canonicalize().unwrap().to_string_lossy().into_owned();
         let _permit = state.semaphore.clone().acquire_owned().await.unwrap();
         let busy = role_handler(
             State(state.clone()),
             Json(RoleRequest {
                 template: "should not land".into(),
                 workspace_enabled: false,
-                workspace_env: "/tmp/custom-harness-env".into(),
+                workspace_env: path.clone(),
             }),
         )
         .await
@@ -2530,12 +2576,23 @@ mod interaction_tests {
         .await
         .into_response();
         assert_eq!(broken.status(), StatusCode::BAD_REQUEST);
+        let missing = role_handler(
+            State(state.clone()),
+            Json(RoleRequest {
+                template: "Role only.".into(),
+                workspace_enabled: true,
+                workspace_env: "/tmp/no-such-harness-workspace-xyz".into(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
         let saved = role_handler(
             State(state.clone()),
             Json(RoleRequest {
                 template: "Role only.".into(),
                 workspace_enabled: false,
-                workspace_env: "/tmp/custom-harness-env".into(),
+                workspace_env: path.clone(),
             }),
         )
         .await
@@ -2543,21 +2600,22 @@ mod interaction_tests {
         assert_eq!(saved.status(), StatusCode::OK);
         let off = crate::config::system_prompt_with_workspace();
         assert!(off.contains("Role only."));
-        assert!(!off.contains("/tmp/custom-harness-env"), "{off}");
+        assert!(!off.contains(&path), "{off}");
         let saved = role_handler(
             State(state),
             Json(RoleRequest {
                 template: "Role only.".into(),
                 workspace_enabled: true,
-                workspace_env: "/tmp/custom-harness-env".into(),
+                workspace_env: path.clone(),
             }),
         )
         .await
         .into_response();
         assert_eq!(saved.status(), StatusCode::OK);
         let on = crate::config::system_prompt_with_workspace();
-        assert!(on.contains("/tmp/custom-harness-env"), "{on}");
+        assert!(on.contains(&path), "{on}");
         assert!(on.contains("Role only."));
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[tokio::test]
@@ -3232,12 +3290,12 @@ mod workspace_tests {
     #[test]
     fn nests_children_and_stops_at_the_depth_cap() {
         let root = temp_tree("depth");
-        // a/b/c/d/e/f/deep.txt is seven components. a through e are
-        // expanded (the collapsible layers), and f is listed but not
-        // descended into. That is three more collapsible layers than
-        // the old cap, which stopped at c.
-        std::fs::create_dir_all(root.join("a/b/c/d/e/f")).unwrap();
-        touch(&root.join("a/b/c/d/e/f/deep.txt"), "deep");
+        // a/b/c/d/e/f/g/h/i/deep.txt is ten components. a through h are
+        // expanded (the collapsible layers), and i is listed but not
+        // descended into. That is three more collapsible layers than the
+        // previous cap, which stopped at f.
+        std::fs::create_dir_all(root.join("a/b/c/d/e/f/g/h/i")).unwrap();
+        touch(&root.join("a/b/c/d/e/f/g/h/i/deep.txt"), "deep");
         touch(&root.join("a/one.rs"), "1");
         let mut budget = WORKSPACE_MAX_ENTRIES;
         let (entries, truncated) = walk_workspace(&root, 1, &mut budget);
@@ -3246,7 +3304,7 @@ mod workspace_tests {
         // Deeper levels list directories before files.
         assert_eq!(names(&entries[0].children), vec!["b", "one.rs"]);
         let mut node = &entries[0];
-        for expected in ["b", "c", "d", "e", "f"] {
+        for expected in ["b", "c", "d", "e", "f", "g", "h", "i"] {
             assert!(
                 node.children.iter().any(|child| child.name == expected && child.dir),
                 "missing expanded directory {expected} under {}",
@@ -3258,10 +3316,26 @@ mod workspace_tests {
                 .find(|child| child.name == expected)
                 .unwrap();
         }
-        assert_eq!(node.name, "f");
+        assert_eq!(node.name, "i");
         assert!(node.dir);
-        // The depth cap stopped the descent: f has no children listed.
+        // The depth cap stopped the descent: i has no children listed.
         assert!(node.children.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn siblings_are_listed_before_a_deep_folder_spends_the_budget() {
+        let root = temp_tree("siblings");
+        std::fs::create_dir_all(root.join("a/nested")).unwrap();
+        touch(&root.join("a/nested/one.txt"), "1");
+        touch(&root.join("a/nested/two.txt"), "2");
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        touch(&root.join("b/later.txt"), "l");
+        let mut budget = 3usize;
+        let (entries, truncated) = walk_workspace(&root, 1, &mut budget);
+        assert!(truncated, "the walk stopped at the budget");
+        assert_eq!(names(&entries), vec!["a", "b"]);
+        assert!(entries[1].children.is_empty(), "b was listed, not descended");
         let _ = std::fs::remove_dir_all(&root);
     }
 

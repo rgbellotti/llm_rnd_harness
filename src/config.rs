@@ -52,14 +52,17 @@ pub(crate) const ROLE_TEMPLATE_MAX: usize = 64 * 1024;
 pub(crate) const WORKSPACE_ENV_MAX: usize = 4096;
 
 /// The role the next run reads, plus whether the workspace sentence follows it.
-/// Process-local, like [`CURRENT_MODEL`]. A restart returns to the built-in
-/// role until the page sends the copy it saved in the browser.
+/// The role template is process-local, like [`CURRENT_MODEL`]: a restart
+/// returns to the built-in role until the page sends the copy it saved in
+/// the browser. The workspace choice is also written beside history, so the
+/// aimed directory survives a restart without that page.
 #[derive(Clone, Debug)]
 pub(crate) struct RoleSettings {
     pub template: String,
     pub workspace_enabled: bool,
-    /// Empty means the launch directory. Tool processes keep that directory
-    /// either way; this path is only the one named in the sentence.
+    /// Empty means the harness root (the launch directory). Relative tool
+    /// paths and `run_cmd` start here. The web tool, registered corpora, and
+    /// the history file stay with the harness root either way.
     pub workspace_env: String,
 }
 
@@ -141,6 +144,277 @@ pub(crate) fn normalize_workspace_env(raw: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     Ok(trimmed.to_string())
+}
+
+/// Accept a directory the person chose, or the empty string for the harness
+/// root. A missing path, a file, or a path that cannot be canonicalized is
+/// refused so the work pane is not aimed at a name the harness cannot list.
+/// The stored form is the canonical path, or empty when that path is the
+/// harness root.
+pub(crate) fn prepare_workspace_env(raw: &str) -> Result<String, String> {
+    let normalized = normalize_workspace_env(raw)?;
+    if normalized.is_empty() {
+        return Ok(String::new());
+    }
+    let path = std::path::PathBuf::from(&normalized);
+    let canonical = path.canonicalize().map_err(|error| {
+        format!("Workspace path is not a readable directory ({error}).")
+    })?;
+    if !canonical.is_dir() {
+        return Err("Workspace path is not a directory.".to_string());
+    }
+    if canonical.as_path() == WORKSPACE_DIR.as_path() {
+        return Ok(String::new());
+    }
+    let text = canonical.to_string_lossy();
+    if text.len() > WORKSPACE_ENV_MAX {
+        return Err(format!(
+            "Workspace path is longer than {WORKSPACE_ENV_MAX} bytes."
+        ));
+    }
+    Ok(text.into_owned())
+}
+
+/// Directory relative tool paths and `run_cmd` use. Empty settings mean the
+/// harness root. A directory removed after it was saved is still returned:
+/// falling back silently would write into the harness tree while the role
+/// names the missing project.
+pub(crate) fn active_workspace_dir() -> std::path::PathBuf {
+    let named = role_settings().workspace_env.trim().to_string();
+    if named.is_empty() {
+        WORKSPACE_DIR.clone()
+    } else {
+        std::path::PathBuf::from(named)
+    }
+}
+
+pub(crate) fn active_workspace_string() -> String {
+    active_workspace_dir().to_string_lossy().into_owned()
+}
+
+/// Relative paths resolve against the selected workspace. Absolute paths are
+/// left unchanged. `../` is allowed; the caller states the resolved location.
+pub(crate) fn resolve_workspace_path(path: &str) -> std::path::PathBuf {
+    let candidate = std::path::Path::new(path);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        active_workspace_dir().join(candidate)
+    }
+}
+
+/// Saved workspace choice. Lives beside history, off the agent-writable
+/// workspace, so aiming at a project does not leave the setting inside it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct WorkspaceStore {
+    path: String,
+    enabled: bool,
+}
+
+/// Tests redirect the store so a role update cannot write the person's real
+/// harness directory. Unset means persistence is skipped for that test.
+#[cfg(test)]
+pub(crate) static WORKSPACE_STORE_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+fn workspace_store_file() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        return WORKSPACE_STORE_OVERRIDE
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+    }
+    #[cfg(not(test))]
+    {
+        harness_state_dir().map(|dir| dir.join("workspace.json"))
+    }
+}
+
+#[cfg(not(test))]
+fn harness_state_dir() -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(std::path::PathBuf::from(xdg).join("harness"));
+    }
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        std::path::PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("harness"),
+    )
+}
+
+fn refuse_symlink(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "{} is a symlink. Refusing to use it as the workspace store.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_private_store_dir(dir: &std::path::Path) -> Result<(), String> {
+    refuse_symlink(dir)?;
+    if dir.exists() {
+        if !dir.is_dir() {
+            return Err(format!(
+                "workspace store directory {} exists and is not a directory.",
+                dir.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(dir)
+                .map_err(|error| {
+                    format!("could not read {}: {error}", dir.display())
+                })?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode != 0o700 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |error| {
+                        format!(
+                            "could not set {} to mode 0700: {error}",
+                            dir.display()
+                        )
+                    },
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!("could not create {}: {error}", parent.display())
+        })?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|error| {
+        format!(
+            "could not create {} with mode 0700: {error}",
+            dir.display()
+        )
+    })
+}
+
+fn write_workspace_store(file: &std::path::Path, path: &str, enabled: bool) -> Result<(), String> {
+    let parent = file.parent().filter(|parent| !parent.as_os_str().is_empty()).ok_or_else(
+        || "workspace store has no directory".to_string(),
+    )?;
+    ensure_private_store_dir(parent)?;
+    refuse_symlink(file)?;
+    let body = serde_json::to_vec_pretty(&WorkspaceStore {
+        path: path.to_string(),
+        enabled,
+    })
+    .map_err(|error| format!("could not encode the workspace store: {error}"))?;
+    let mut tmp_name = file.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_name);
+    refuse_symlink(&tmp)?;
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options.open(&tmp).map_err(|error| {
+            format!("could not write {}: {error}", tmp.display())
+        })?;
+        std::io::Write::write_all(&mut out, &body)
+            .and_then(|_| std::io::Write::write_all(&mut out, b"\n"))
+            .map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
+        let _ = out.sync_all();
+    }
+    std::fs::rename(&tmp, file).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not replace {}: {error}", file.display())
+    })
+}
+
+fn remove_workspace_store(file: &std::path::Path) -> Result<(), String> {
+    refuse_symlink(file)?;
+    match std::fs::remove_file(file) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "could not remove the workspace store {}: {error}",
+            file.display()
+        )),
+    }
+}
+
+/// Write the aimed directory. An empty path with the sentence on is the
+/// default, so the file is removed. Tests with no override skip the write.
+pub(crate) fn persist_workspace_choice(path: &str, enabled: bool) -> Result<(), String> {
+    let Some(file) = workspace_store_file() else {
+        return Ok(());
+    };
+    if path.is_empty() && enabled {
+        return remove_workspace_store(&file);
+    }
+    write_workspace_store(&file, path, enabled)
+}
+
+/// Apply the saved directory before the page connects. A missing or unusable
+/// path warns and leaves the harness root in memory; the file is kept so a
+/// temporarily unmounted directory is not forgotten until the person saves
+/// again.
+pub(crate) fn load_persisted_workspace() -> Result<(), String> {
+    let Some(file) = workspace_store_file() else {
+        return Ok(());
+    };
+    if !file.exists() {
+        return Ok(());
+    }
+    refuse_symlink(&file)?;
+    let text = std::fs::read_to_string(&file).map_err(|error| {
+        format!("could not read {}: {error}", file.display())
+    })?;
+    let store: WorkspaceStore = serde_json::from_str(&text).map_err(|error| {
+        format!("{} is not a workspace store: {error}", file.display())
+    })?;
+    let path = if store.path.trim().is_empty() {
+        String::new()
+    } else {
+        match prepare_workspace_env(&store.path) {
+            Ok(path) => path,
+            Err(reason) => {
+                eprintln!(
+                    "workspace: saved directory is not usable ({reason}). Using the harness root until it is set again."
+                );
+                String::new()
+            }
+        }
+    };
+    let current = role_settings();
+    store_role_settings(RoleSettings {
+        template: current.template,
+        workspace_enabled: store.enabled,
+        workspace_env: path,
+    })
+    .map_err(|()| "role lock poisoned".to_string())
 }
 
 pub(crate) fn system_prompt_with_workspace() -> String {
@@ -363,6 +637,57 @@ mod config_tests {
         assert!(normalize_workspace_env("a\nb").is_err());
         assert!(normalize_role_template("ok").is_ok());
         assert!(normalize_role_template(&"x".repeat(ROLE_TEMPLATE_MAX + 1)).is_err());
+    }
+
+    struct ClearStore;
+    impl Drop for ClearStore {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = WORKSPACE_STORE_OVERRIDE.lock() {
+                *guard = None;
+            }
+        }
+    }
+
+    #[test]
+    fn a_workspace_choice_reloads_and_a_missing_directory_is_refused() {
+        let _lock = role_lock();
+        let _restore = RestoreRole(role_settings());
+        let _clear = ClearStore;
+        let dir = std::env::temp_dir().join(format!(
+            "harness-ws-store-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("workspace.json");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        {
+            let mut guard = WORKSPACE_STORE_OVERRIDE
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            *guard = Some(file.clone());
+        }
+        let prepared = prepare_workspace_env(&project.to_string_lossy()).expect("project");
+        assert_eq!(prepared, project.canonicalize().unwrap().to_string_lossy());
+        assert!(prepare_workspace_env("/tmp/no-such-harness-workspace-xyz").is_err());
+        assert_eq!(
+            prepare_workspace_env(&workspace_dir_string()).expect("root"),
+            ""
+        );
+        persist_workspace_choice(&prepared, false).expect("save");
+        store_role_settings(default_role_settings()).expect("reset memory");
+        load_persisted_workspace().expect("load");
+        let loaded = role_settings();
+        assert_eq!(loaded.workspace_env, prepared);
+        assert!(!loaded.workspace_enabled);
+        assert_eq!(active_workspace_dir(), project.canonicalize().unwrap());
+        persist_workspace_choice("", true).expect("reset");
+        assert!(!file.exists(), "the default choice removes the store");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

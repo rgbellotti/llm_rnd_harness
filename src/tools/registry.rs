@@ -332,11 +332,13 @@ pub(crate) async fn run_custom_tool(spec: &CustomToolSpec, argv: Vec<String>) ->
         };
     }
     // Use the canonical path that was validated at startup, not the
-    // model-visible template's argv[0].
+    // model-visible template's argv[0]. The working directory follows the
+    // selected workspace so a project aim is where the tool starts.
+    let cwd = crate::config::active_workspace_dir();
     let captured = crate::tools::capture::run(
         executable,
         &argv[1..],
-        &crate::config::WORKSPACE_DIR,
+        &cwd,
         CUSTOM_TOOL_TIMEOUT,
         crate::config::MAX_TOOL_OUTPUT_BYTES,
     )

@@ -783,12 +783,7 @@ enum TargetRead {
 }
 
 fn resolve_literal_path(path: &str) -> PathBuf {
-    let candidate = Path::new(path);
-    if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        crate::config::WORKSPACE_DIR.join(candidate)
-    }
+    crate::config::resolve_workspace_path(path)
 }
 
 fn read_target(path: &Path) -> TargetRead {

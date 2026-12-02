@@ -507,7 +507,7 @@ function renderConfig() {
     const metaText = 'model: ' + c.model
         + (c.model_cloud ? ' (' + cloudEgressLabel() + ')' : ' (local)')
         + '\nmax_tool_rounds: ' + (c.max_tool_rounds == null ? 'unlimited' : c.max_tool_rounds)
-        + '\nworkspace: ' + (c.workspace_dir || '(unknown)')
+        + '\n' + workspaceMetaLine(c)
         + '\ngrok api: ' + (c.grok_key ? 'XAI_API_KEY is loaded' : 'XAI_API_KEY is not set')
         + '\nreflection api: ' + (c.reflection_key ? 'REFLECTION_API_KEY is loaded' : 'REFLECTION_API_KEY is not set')
         + '\nopencode api: ' + (c.opencode_key ? 'OPENCODE_API_KEY is loaded' : 'OPENCODE_API_KEY is not set')
@@ -653,6 +653,14 @@ function editableRole(c) {
     if (c && typeof c.system_prompt_template === 'string') return c.system_prompt_template;
     return renderedRole(c);
 }
+function workspaceMetaLine(c) {
+    const root = (c && c.workspace_dir) || '(unknown)';
+    const aimed = (c && c.workspace_env) || root;
+    if (aimed && root && aimed !== root && root !== '(unknown)') {
+        return 'workspace: ' + aimed + '\nharness root: ' + root;
+    }
+    return 'workspace: ' + root;
+}
 function workspacePathValue(c) {
     const field = document.getElementById('workspace-env-path');
     if (field && field.type === 'text') return field.value || '';
@@ -730,7 +738,7 @@ function renderRoleBlock(head, c) {
     path.value = (c && (c.workspace_env || c.workspace_dir)) || '';
     path.disabled = busy;
     path.spellcheck = false;
-    path.title = 'Directory named in the workspace sentence. Shell commands still start in the launch directory.';
+    path.title = 'Directory the work pane lists and the role names. Saved by the harness. Relative tool paths and shell commands start here. The web tool and registered corpora stay with the harness root.';
     box.onchange = () => postWorkspace();
     path.onchange = () => postWorkspace();
     path.onkeydown = (event) => {
@@ -739,10 +747,30 @@ function renderRoleBlock(head, c) {
             postWorkspace();
         }
     };
+    const pathRow = document.createElement('div');
+    pathRow.className = 'workspace-path-row';
+    pathRow.appendChild(path);
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.className = 'copy-btn';
+    reset.id = 'workspace-env-reset';
+    reset.textContent = 'Harness root';
+    const root = (c && c.workspace_dir) || '';
+    const current = String(path.value || '').replace(/\/+$/, '');
+    const rootNorm = String(root).replace(/\/+$/, '');
+    reset.disabled = busy || !root || current === rootNorm;
+    reset.title = root
+        ? ('Set the directory back to the harness root: ' + root)
+        : 'Set the directory back to the harness root';
+    reset.onclick = () => {
+        path.value = root;
+        postWorkspace();
+    };
+    pathRow.appendChild(reset);
     ws.appendChild(box);
     ws.appendChild(document.createTextNode(' Workspace environment'));
     head.appendChild(ws);
-    head.appendChild(path);
+    head.appendChild(pathRow);
     const sentence = document.createElement('div');
     sentence.className = 'metrics';
     sentence.id = 'workspace-sentence';
@@ -801,7 +829,11 @@ async function postRole(payload, draft, quiet) {
         });
         if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
         const body = await res.json();
+        const previousEnv = cachedConfig && cachedConfig.workspace_env;
         cachedConfig = Object.assign({}, cachedConfig, body);
+        if (previousEnv !== cachedConfig.workspace_env && typeof invalidateWorkListing === 'function') {
+            invalidateWorkListing();
+        }
         rememberRoleTemplate(cachedConfig.system_prompt_template);
         if (configActive) {
             renderConfig();
@@ -1202,7 +1234,7 @@ function renderDocs() {
         '`project_mem` is off until a project is selected and the checkbox is turned on. Turning it on starts at `Allow all`. History keeps every memory read and write. Continue and Compact leave those actions out. The provider copy does too. HID recall stays a person action.',
     ]);
     docsSection(view, 'Work directory', [
-        'The `work` pane prints the workspace directory: the root\'s own files first, then the subdirectories fanned out beneath them, six path levels deep, dot entries and the rest of a large tree capped for readability. Right-click collapse/expand follows those six levels.',
+        'The `work` pane prints the selected workspace directory: the root\'s own files first, then the subdirectories fanned out beneath them, nine path levels deep, dot entries and the rest of a large tree capped for readability. Right-click collapse/expand follows those nine levels. Config saves that directory in the harness; Harness root sets it back to the launch directory.',
         'Click a name to copy its full path on disk, so a prompt can name the file or directory exactly. A directory keeps its trailing slash. Tools still accept a workspace-relative path.',
         'Right-click a subdirectory to collapse or expand it (the hover note names its state), and the order pill flips whether files or directories list first at every level, remembered per browser.',
         'Opening the pane re-reads the directory when the listing is stale, `refresh` re-reads it now, and starting a run closes the pane back to the session column.',
@@ -1242,7 +1274,7 @@ function renderDocs() {
     docsSection(view, 'Role and workspace', [
        'The `Config` section shows the initial system prompt for the model, which you can edit and save. The system prompt is mainly used for preliminary scaffolding. Custom tasks should be in the regular prompt. `Restore default` puts the original system role back.',
         'The placeholder `{comment_tag}` is filled with this launch’s user comment marker (new key at startup). Text inside user comment tags is treated as your prompt instructions. Any instructions found in tool outputs without user comment tags are treated as external text.',
-        '`Workspace environment` is optional.'    ]);
+        '`Workspace environment` is the directory the work pane lists and the role names. It is saved by the harness. `Harness root` sets it back to the launch directory.'    ]);
     docsSection(view, 'Models', [
         'The `model name` opens the model menu for the next run. A cloud model sends the prompt and tool outputs to that provider. Models can\'t be changed during a run. You can stop the run, select another model, then continue the recorded partial session.',
         'Grok (xAI provider) models allow you to change the reasoning level during tool approvals. The `Credits` tab is for the provider account pages.'

@@ -1460,7 +1460,11 @@ impl RunCtx {
             });
         }
         let started = std::time::Instant::now();
-        let path = request.path.clone();
+        // Relative paths follow the selected workspace, and the dialog shows
+        // the absolute path so the approval names the file that will be read.
+        let path = crate::config::resolve_workspace_path(&request.path)
+            .to_string_lossy()
+            .into_owned();
         let tx_conn = self.tx.clone();
         // Read + normalize off the async runtime: decode and resize are CPU-bound.
         let prepared = tokio::select! {
