@@ -33,6 +33,7 @@ mod diff;
 mod harden;
 mod history;
 mod keys;
+mod live_blocks;
 mod markdown;
 mod memory;
 mod model_voice;
@@ -69,9 +70,10 @@ use ollama_rs::Ollama;
 use server::{
     approve_handler, config_handler, context_window_handler, decision_handler,
     decision_model_handler, default_model_handler, diff_handler, generate_handler,
-    history_delete_handler, history_event_handler, history_get_handler, history_list_handler,
-    history_page_handler, history_rounds_handler, model_handler, reasoning_effort_handler,
-    phase_skip_handler, render_handler, role_handler, stop_handler, tools_handler,
+    history_block_handler, history_delete_handler, history_event_handler, history_get_handler,
+    history_list_handler, history_page_handler, history_rounds_handler, model_handler,
+    reasoning_effort_handler, phase_skip_handler, render_handler, role_handler, stop_handler,
+    tools_handler,
 };
 use tools::registry::load_custom_tools;
 
@@ -404,6 +406,7 @@ async fn async_main() {
         .route("/history/events/{hid}", get(history_event_handler))
         .route("/history/{id}", get(history_get_handler))
         .route("/history/{id}/rounds", get(history_rounds_handler))
+        .route("/history/{id}/block", get(history_block_handler))
         .route("/history/{id}", delete(history_delete_handler))
         // Every route needs the launch token and a loopback Host: the
         // harness runs shell commands, so "it binds to localhost" is not

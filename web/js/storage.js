@@ -3,6 +3,27 @@
 // results with the tab so a refresh shows the same evidence. A tab that
 // does not fit keeps its run id and reloads that tool text from history.
 // Needs core.js, tabs.js, rounds.js, stream.js (handleEvent, for rehydrate).
+function persistLoadedToolItems(list) {
+    return (list || []).map(item => {
+        if (!item || !item.loadedOnDemand || !item.hid) return item;
+        const copy = Object.assign({}, item);
+        if (copy.kind === 'call' || copy.arguments) {
+            const text = (() => { try { return JSON.stringify(item.arguments || {}); } catch (e) { return ''; } })();
+            copy.arguments = {};
+            copy.argumentsTail = '';
+            copy.partialArguments = true;
+            copy.totalBytes = typeof toolBytes === 'function' ? toolBytes(text) : text.length;
+            copy.base = 0;
+        } else {
+            const text = item.output == null ? '' : String(item.output);
+            copy.output = typeof toolTail === 'function' ? toolTail(text, 65536) : text.slice(-65536);
+            copy.partial = true;
+            copy.totalBytes = typeof toolBytes === 'function' ? toolBytes(text) : text.length;
+            copy.base = Math.max(0, copy.totalBytes - (typeof toolBytes === 'function' ? toolBytes(copy.output) : copy.output.length));
+        }
+        return copy;
+    });
+}
 function leanSession(s, keepTools) {
     if (keepTools === undefined) keepTools = true;
     const rounds = {};
@@ -13,12 +34,13 @@ function leanSession(s, keepTools) {
             rounds[n] = { evicted: true, model: r.model || '', metrics: r.metrics || null, contextBudgets: r.contextBudgets || [] };
             continue;
         }
-        const round = { model: r.model, thinking: r.thinking, content: r.content, contentHtml: r.contentHtml, metrics: r.metrics, thinkingHid: r.thinkingHid || null, contentHid: r.contentHid || null, contextBudgets: r.contextBudgets || [] };
+        const partialContent = !!(r.blocks && r.blocks.content && r.blocks.content.partial);
+        const round = { model: r.model, thinking: r.thinking, content: r.content, contentHtml: partialContent ? '' : r.contentHtml, metrics: r.metrics, thinkingHid: r.thinkingHid || null, contentHid: r.contentHid || null, contextBudgets: r.contextBudgets || [], blocks: r.blocks || null };
         if (keepTools) {
-            round.toolCalls = r.toolCalls || [];
-            round.toolResults = r.toolResults || [];
-            round.toolPreviews = persistablePreviews(r.toolPreviews);
-            round.evidence = persistablePreviews(r.evidence);
+            round.toolCalls = persistLoadedToolItems(r.toolCalls);
+            round.toolResults = persistLoadedToolItems(r.toolResults);
+            round.toolPreviews = persistablePreviews(persistLoadedToolItems(r.toolPreviews));
+            round.evidence = persistablePreviews(persistLoadedToolItems(r.evidence));
         }
         rounds[n] = round;
     }
@@ -142,7 +164,13 @@ function restore() {
                     : { model: lr.model || '', thinking: lr.thinking || '', content: lr.content || '', contentHtml: lr.contentHtml || '',
                         thinkingHid: lr.thinkingHid || null, contentHid: lr.contentHid || null,
                         toolCalls: lr.toolCalls || [], toolResults: lr.toolResults || [], toolPreviews: lr.toolPreviews || [],
-                        evidence: lr.evidence || [], metrics: lr.metrics || null, contextBudgets: lr.contextBudgets || [] };
+                        evidence: lr.evidence || [], metrics: lr.metrics || null, contextBudgets: lr.contextBudgets || [],
+                        blocks: lr.blocks || null };
+                if (s.data.rounds[n].blocks) {
+                    for (const key of ['thinking', 'content']) {
+                        if (s.data.rounds[n].blocks[key]) s.data.rounds[n].blocks[key].loading = false;
+                    }
+                }
                 continue;
             }
             const r = ensureRound(s, n, lr.model || '');
@@ -169,19 +197,30 @@ function restore() {
             s.data.rounds[n] = { model: lr.model || '', thinking: lr.thinking || '', content: lr.content || '', contentHtml: '',
                 thinkingHid: lr.thinkingHid || null, contentHid: lr.contentHid || null,
                 toolCalls: lr.toolCalls || [], toolResults: lr.toolResults || [], toolPreviews: lr.toolPreviews || [],
-                evidence: lr.evidence || [], metrics: lr.metrics || null, contextBudgets: lr.contextBudgets || [] };
-            appendStoredTools(r, s.data.rounds[n], commentTagOf(s));
+                evidence: lr.evidence || [], metrics: lr.metrics || null, contextBudgets: lr.contextBudgets || [],
+                blocks: lr.blocks || null };
+            if (s.data.rounds[n].blocks) {
+                for (const key of ['thinking', 'content']) {
+                    if (s.data.rounds[n].blocks[key]) s.data.rounds[n].blocks[key].loading = false;
+                }
+            }
+            appendStoredTools(r, s.data.rounds[n], commentTagOf(s), s, n);
             if (typeof paintContextBudgetNotes === 'function') paintContextBudgetNotes(r, s.data.rounds[n].contextBudgets);
+            if (typeof syncBlockMore === 'function') {
+                syncBlockMore(s, n, 'thinking');
+                syncBlockMore(s, n, 'content');
+            }
         }
         for (const n of order) {
             if (s.deferSplit) break;
             const lr = (L.data && L.data.rounds && L.data.rounds[n]) || {};
+            const contentPartial = !!(lr.blocks && lr.blocks.content && lr.blocks.content.partial);
             if (lr.contentHtml) {
                 // Browser storage is mutable: sanitize cached HTML before insertion.
                 const html = sanitizeRendered(lr.contentHtml, false);
                 if (html) showRenderedResponse(s, n, html);
                 else restoreRenderedResponse(s, n);
-            } else if (lr.content) {
+            } else if (lr.content && !contentPartial) {
                 restoreRenderedResponse(s, n);
             }
         }
@@ -248,31 +287,41 @@ function paintStoredText(el, text) {
     if (typeof fillCommented === 'function') fillCommented(el, text);
     else el.textContent = text == null ? '' : String(text);
 }
-function appendStoredTools(r, data, tag) {
+function appendStoredTools(r, data, tag, s, n) {
     const show = (text) => (typeof maskCommentTags === 'function' ? maskCommentTags(text, tag) : (text == null ? '' : String(text)));
     const evidence = Array.isArray(data.evidence) && data.evidence.length ? data.evidence : null;
-    const grouped = []
-        .concat((data.toolCalls || []).map(c => ({ kind: 'call', name: c.name, arguments: c.arguments, hid: c.hid })))
-        .concat((data.toolPreviews || []).map(p => ({ kind: 'preview', name: p.name, output: p.output, duration_ms: p.duration_ms, hid: p.hid })))
-        .concat((data.toolResults || []).map(res => ({ kind: 'result', name: res.name, output: res.output, duration_ms: res.duration_ms, hid: res.hid })));
+    // Keep the original objects: a lazy tool block is replaced in place
+    // after its full event loads, so both the arrays and evidence update.
+    const calls = (data.toolCalls || []).map(c => { if (c && !c.kind) c.kind = 'call'; return c; });
+    const previews = (data.toolPreviews || []).map(p => { if (p && !p.kind) p.kind = 'preview'; return p; });
+    const results = (data.toolResults || []).map(res => { if (res && !res.kind) res.kind = 'result'; return res; });
+    const grouped = [].concat(calls, previews, results);
     const items = evidence || grouped;
     let fetchResultIndex = 0;
     for (const item of items) {
+        if (!item) continue;
         const d = document.createElement('div');
-        if (item.kind === 'preview' && item.name === 'web_fetch' && typeof renderWebFetchPreview === 'function') {
-            d.className = 'tool tool-preview';
-            renderWebFetchPreview(d, show, item);
+        const opts = { round: n };
+        if (item.kind === 'result' && item.name === 'web_fetch') {
+            opts.stderr = typeof webFetchStderrAt === 'function' ? webFetchStderrAt(data.toolPreviews, fetchResultIndex) : '';
+            fetchResultIndex += 1;
+        }
+        if (typeof paintToolItem === 'function') {
+            paintToolItem(d, item, s, show, opts);
         } else if (item.kind === 'preview') {
             d.className = 'tool tool-preview';
-            paintStoredText(d, (typeof withHid === 'function' ? withHid('▶ ' + originalPreviewLabel(item.name) + ' (before review, ' + item.duration_ms + ' ms)', item.hid) : ('▶ ' + originalPreviewLabel(item.name) + ' (before review, ' + item.duration_ms + ' ms)')) + '\n' + show(item.output));
-        } else if (item.kind === 'result' && item.name === 'web_fetch' && typeof renderWebFetchResult === 'function') {
-            d.className = 'tool tool-result';
-            const stderr = typeof webFetchStderrAt === 'function' ? webFetchStderrAt(data.toolPreviews, fetchResultIndex) : '';
-            fetchResultIndex += 1;
-            renderWebFetchResult(d, show, item, stderr);
+            if (item.name === 'web_fetch' && typeof renderWebFetchPreview === 'function') {
+                renderWebFetchPreview(d, show, item);
+            } else {
+                paintStoredText(d, (typeof withHid === 'function' ? withHid('▶ ' + originalPreviewLabel(item.name) + ' (before review, ' + item.duration_ms + ' ms)', item.hid) : ('▶ ' + originalPreviewLabel(item.name) + ' (before review, ' + item.duration_ms + ' ms)')) + '\n' + show(item.output));
+            }
         } else if (item.kind === 'result') {
             d.className = 'tool tool-result';
-            paintStoredText(d, (typeof withHid === 'function' ? withHid('▶ TOOL RESULT (' + item.duration_ms + ' ms)', item.hid) : ('▶ TOOL RESULT (' + item.duration_ms + ' ms)')) + '\n' + show(item.output));
+            if (item.name === 'web_fetch' && typeof renderWebFetchResult === 'function') {
+                renderWebFetchResult(d, show, item, opts.stderr || '');
+            } else {
+                paintStoredText(d, (typeof withHid === 'function' ? withHid('▶ TOOL RESULT (' + item.duration_ms + ' ms)', item.hid) : ('▶ TOOL RESULT (' + item.duration_ms + ' ms)')) + '\n' + show(item.output));
+            }
         } else {
             d.className = 'tool';
             const rawCallText = (typeof formatToolCallText === 'function')
@@ -280,14 +329,13 @@ function appendStoredTools(r, data, tag) {
                 : ('▶ TOOL CALL → ' + item.name);
             const shownCall = typeof withHid === 'function' ? withHid(rawCallText, item.hid) : rawCallText;
             if (typeof paintShellView === 'function' && item.arguments && typeof item.arguments.command === 'string') {
-                // Same dual view as the live path: pretty command shown,
-                // the raw text kept as the copy/curate source.
                 paintShellView(d, shownCall, typeof withHid === 'function' ? withHid(formatToolCallText(item.name, item.arguments, true), item.hid) : formatToolCallText(item.name, item.arguments, true));
             } else {
                 paintStoredText(d, shownCall);
             }
         }
         r.body.appendChild(d);
+        if (typeof rememberToolDom === 'function') rememberToolDom(item, { node: d });
     }
 }
 

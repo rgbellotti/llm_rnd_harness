@@ -874,7 +874,7 @@ mod tests {
         assert_eq!(conversation_header_value(&opencode::SPEC, "  "), None);
         assert_eq!(
             opencode::SPEC.request_headers,
-            [("User-Agent", "llm-rnd-harness/0.1.0")]
+            [("User-Agent", "llm-rnd-harness/0.1.1")]
         );
     }
 

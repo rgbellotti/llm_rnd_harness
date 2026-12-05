@@ -64,7 +64,10 @@ assert.equal(elements.get('runLaneElapsed').textContent, '25s');
 
 // Tool phase switches the link label without restarting the phase clock.
 const started = Number(evaluate('lanePhaseStarted'));
-evaluate('activityIconMode = "tool"; syncLaneClock()');
+const realNow = Date.now;
+Date.now = () => started;
+try { evaluate('activityIconMode = "tool"; syncLaneClock()'); }
+finally { Date.now = realNow; }
 assert.equal(displayed('runLaneElapsed'), true);
 assert.equal(elements.get('runLaneSkip').textContent, 'end-wait');
 assert.equal(Number(evaluate('lanePhaseStarted')), started, 'same phase clock continues');

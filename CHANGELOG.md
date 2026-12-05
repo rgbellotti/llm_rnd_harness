@@ -6,7 +6,19 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-05
+
 ### Added
+
+- Long thinking and response blocks now render incrementally and keep a
+  bounded tail in the browser. Older text is paged from a new live-block
+  range API (and from recorded history), with a **load earlier** control
+  on the block. History round windows can also return only block tails,
+  so opening a long transcript no longer pulls every full block into the
+  page. Large tool calls and outputs use the same paging with **load
+  full**, and a long response's rendered HTML is built only when the
+  reader asks for it. Copy, export, and continue hydrate the full text on
+  demand.
 
 - Config's workspace directory is saved by the harness and restored on the
   next launch, so the harness can be aimed at another project. **Harness

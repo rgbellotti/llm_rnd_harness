@@ -708,36 +708,53 @@ function prettyShellForDisplay(command) {
 // source and stays byte-identical; the pretty block is marked so
 // copy/curate text extraction drops it (rawBodyText strips .shell-pretty
 // and .view-toggle, the same treatment rendered markdown gets).
+// Large commands build only the visible view. The raw text is materialized
+// on demand by rawBodyText before copy/finalize.
+const SHELL_LAZY_CHARS = 65536;
 function paintShellView(container, rawText, prettyText) {
     container.textContent = '';
+    const lazy = String(rawText).length + String(prettyText).length > SHELL_LAZY_CHARS;
     const raw = document.createElement('pre');
     raw.className = 'shell-raw';
-    // The raw block keeps the house comment-tag highlighting and is the
-    // copy/curate source.
-    if (typeof fillCommented === 'function') fillCommented(raw, rawText);
-    else raw.textContent = rawText;
+    raw.style.display = 'none';
     const pretty = document.createElement('pre');
     pretty.className = 'shell-pretty';
     const code = document.createElement('code');
     code.className = 'language-bash';
-    code.textContent = typeof safeDisplay === 'function' ? safeDisplay(prettyText) : prettyText;
     pretty.appendChild(code);
     const toggle = document.createElement('button');
     toggle.className = 'view-toggle';
     toggle.type = 'button';
     let showing = 'pretty';
+    let rawBuilt = false;
+    let prettyBuilt = false;
+    const buildRaw = () => {
+        if (rawBuilt) return;
+        rawBuilt = true;
+        if (typeof fillCommented === 'function') fillCommented(raw, rawText);
+        else raw.textContent = rawText;
+        rawText = '';
+    };
+    const buildPretty = () => {
+        if (prettyBuilt) return;
+        prettyBuilt = true;
+        code.textContent = typeof safeDisplay === 'function' ? safeDisplay(prettyText) : prettyText;
+        try { if (typeof highlightRendered === 'function') highlightRendered(pretty); } catch (e) {}
+        prettyText = '';
+    };
     const paint = () => {
+        if (showing === 'raw') buildRaw();
+        else buildPretty();
         raw.style.display = showing === 'raw' ? '' : 'none';
         pretty.style.display = showing === 'raw' ? 'none' : '';
         toggle.textContent = showing === 'raw' ? 'pretty command' : 'raw command';
-        if (showing !== 'raw' && typeof highlightRendered === 'function') {
-            highlightRendered(pretty);
-        }
     };
     toggle.onclick = () => { showing = showing === 'raw' ? 'pretty' : 'raw'; paint(); };
+    container._shellRawText = lazy ? String(rawText) : '';
     container.appendChild(toggle);
     container.appendChild(pretty);
     container.appendChild(raw);
+    if (!lazy) { buildRaw(); buildPretty(); }
     paint();
 }
 function runCmdTimeoutPhrase(args) {
@@ -847,6 +864,16 @@ function mountToolPanes(el, heading, panes) {
     bar.className = 'sub-tabs tool-tabs';
     bar.setAttribute('role', 'tablist');
     const blocks = [];
+    let total = 0;
+    for (const pane of body) {
+        total += pane && pane.text != null ? String(pane.text).length : ((pane && pane.approx) || 0);
+    }
+    // Keep small captures exactly as before. A large capture builds only
+    // the visible pane; hidden panes materialize when their tab is opened.
+    const lazy = total > 65536;
+    const paneText = pane => pane.text != null
+        ? pane.text
+        : (typeof pane.load === 'function' ? pane.load() : '');
     body.forEach((pane, i) => {
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -856,11 +883,21 @@ function mountToolPanes(el, heading, panes) {
         btn.textContent = pane.label;
         const pre = document.createElement('pre');
         pre.className = 'tool-tab-body';
-        fillCommented(pre, pane.text);
         pre.style.display = i === 0 ? '' : 'none';
+        if (!lazy || i === 0) {
+            fillCommented(pre, paneText(pane));
+            pre._built = true;
+            if (lazy) { body[i].text = ''; body[i].load = null; }
+        }
         btn.onclick = () => {
             blocks.forEach((block, j) => {
                 const on = j === i;
+                if (on && !block._built) {
+                    fillCommented(block, paneText(body[j]));
+                    block._built = true;
+                    body[j].text = '';
+                    body[j].load = null;
+                }
                 block.style.display = on ? '' : 'none';
                 const tab = bar.children[j];
                 if (!tab) return;
@@ -881,17 +918,34 @@ function renderWebFetchPreview(el, show, item, heading) {
         fillCommented(el, heading + '\n' + show(item.output));
         return;
     }
-    const panes = [{ label: 'Captured text', text: show(cap.stdout) }];
-    if (String(cap.stderr).trim()) panes.push({ label: 'stderr', text: show(cap.stderr) });
-    if (cap.rawBody) panes.push({ label: 'Original HTML', text: show(cap.rawBody) });
+    const size = String(cap.stdout).length + String(cap.stderr).length + String(cap.rawBody).length;
+    const lazy = size > 65536;
+    const pane = (label, approx, load, text) => lazy
+        ? { label: label, approx: approx, load: load }
+        : { label: label, text: show(text) };
+    const load = pick => () => {
+        const again = parseFetchCapture(item.output);
+        return again ? show(pick(again)) : '';
+    };
+    const panes = [pane('Captured text', cap.stdout.length, load(value => value.stdout), cap.stdout)];
+    if (String(cap.stderr).trim()) panes.push(pane('stderr', cap.stderr.length, load(value => value.stderr), cap.stderr));
+    if (cap.rawBody) panes.push(pane('Original HTML', cap.rawBody.length, load(value => value.rawBody), cap.rawBody));
     mountToolPanes(el, heading, panes);
 }
 function renderWebFetchResult(el, show, item, stderr) {
     const heading = typeof withHid === 'function'
         ? withHid('▶ TOOL RESULT (' + item.duration_ms + ' ms)', item && item.hid)
         : ('▶ TOOL RESULT (' + item.duration_ms + ' ms)');
-    const panes = [{ label: 'Output', text: show(item.output) }];
-    if (stderr && String(stderr).trim()) panes.push({ label: 'stderr', text: show(stderr) });
+    const size = String(item.output).length + String(stderr || '').length;
+    const lazy = size > 65536;
+    const panes = [lazy
+        ? { label: 'Output', approx: String(item.output).length, load: () => show(item.output) }
+        : { label: 'Output', text: show(item.output) }];
+    if (stderr && String(stderr).trim()) {
+        panes.push(lazy
+            ? { label: 'stderr', approx: String(stderr).length, load: () => show(stderr) }
+            : { label: 'stderr', text: show(stderr) });
+    }
     mountToolPanes(el, heading, panes);
 }
 // The launch comment marker is 20 hex characters. Runs recorded before
@@ -1409,6 +1463,10 @@ function noteHistoryApproval(data, ev) {
     for (let i = calls.length - 1; i >= 0; i--) {
         const call = calls[i];
         if (!call || call.limitNoted || call.name !== ev.tool) continue;
+        // A paged call only has a placeholder for its arguments. The full
+        // event is one click away; guessing an edit from an empty object
+        // would invent a change that may not exist.
+        if (call.partialArguments) continue;
         call.limitNoted = true;
         const timeoutEdited = hasLimit && timeoutWasEdited(call.arguments, ev.command_timeout);
         const original = call.arguments && typeof call.arguments.command === 'string' ? call.arguments.command : '';
@@ -1445,6 +1503,20 @@ function historyResultPlan(data, ev) {
     }
     if (preview) preview.paired = true;
     const submittedRaw = ev && ev.output != null ? String(ev.output) : '';
+    // A tail cannot prove whether the submitted output matched the
+    // before-review capture. Render both blocks and let the person load
+    // the full event instead of inventing an edit/suppression decision.
+    if ((preview && typeof toolItemIsPartial === 'function' && toolItemIsPartial(preview))
+        || (ev && ev.block_kind === 'tool_result')) {
+        return {
+            preview: preview,
+            source: '',
+            submitted: submittedReviewText(name, submittedRaw),
+            edited: false,
+            suppress: false,
+            partial: true
+        };
+    }
     const submitted = submittedReviewText(name, submittedRaw);
     const source = preview ? reviewableToolText(preview.name, preview.output) : '';
     const outputEdited = !!(preview && !sameToolText(source, submitted));

@@ -33,7 +33,13 @@ function ensureRound(s, n, model) {
     copyBtn.type = 'button';
     copyBtn.textContent = 'copy\nfull';
     copyBtn.title = 'Copy this whole round';
-    copyBtn.onclick = () => copyText(rawBodyText({ body }), copyBtn);
+    copyBtn.onclick = () => {
+        if (typeof copyRoundText === 'function') copyRoundText(s, n, copyBtn);
+        else {
+            if (typeof flushRoundStreamPaints === 'function') flushRoundStreamPaints(s.id, n, true);
+            copyText(rawBodyText({ body }), copyBtn);
+        }
+    };
     const selCurate = document.createElement('button');
     selCurate.className = 'copy-btn';
     selCurate.type = 'button';
@@ -116,19 +122,74 @@ function ensureRound(s, n, model) {
         if (typeof placeRoundElement === 'function') placeRoundElement(s, n, sec);
         else s.nodes.container.appendChild(sec);
     }
-    const ref = { sec, body, preview, toggle, det, thinkingBody: tb, contentEl: content, renderedEl: rendered, viewToggle, toolSummary, condenseLink, expandHit, showingRendered: false, condensed: false, finalized: false, totalLines: 0 };
+    const ref = { sec, body, preview, toggle, det, thinkingBody: tb, contentEl: content, renderedEl: rendered, viewToggle, toolSummary, condenseLink, expandHit, showingRendered: false, condensed: false, finalized: false, totalLines: 0, renderOnDemand: false, renderLoaded: false, renderLoading: false };
     viewToggle.onclick = () => {
         if (ref.showingRendered) {
             ref.renderedEl.style.display = 'none';
             ref.contentEl.style.display = '';
             viewToggle.textContent = 'view rendered';
             ref.showingRendered = false;
-        } else {
-            ref.contentEl.style.display = 'none';
-            ref.renderedEl.style.display = '';
-            viewToggle.textContent = 'view as text';
-            ref.showingRendered = true;
+            if (ref.renderOnDemand) {
+                // The rendered tree is a second full copy. Drop it when the
+                // reader goes back to the raw tail.
+                ref.renderedEl.innerHTML = '';
+                ref.renderLoaded = false;
+            }
+            if (typeof syncBlockMore === 'function') syncBlockMore(s, n, 'content');
+            return;
         }
+        if (ref.renderOnDemand) {
+            if (ref.renderLoading) return;
+            if (ref.renderLoaded) {
+                ref.contentEl.style.display = 'none';
+                ref.renderedEl.style.display = '';
+                viewToggle.textContent = 'view as text';
+                ref.showingRendered = true;
+                return;
+            }
+            ref.renderLoading = true;
+            viewToggle.disabled = true;
+            viewToggle.textContent = 'loading rendered…';
+            Promise.resolve()
+                .then(async () => {
+                    if (typeof fetchFullBlock !== 'function') throw new Error('the block pager is unavailable');
+                    const full = await fetchFullBlock(s, n, 'content');
+                    if (!full || typeof full.text !== 'string') throw new Error('the full response is unavailable');
+                    const res = await apiFetch('/render', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ content: full.text })
+                    });
+                    if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
+                    const result = await res.json();
+                    const html = typeof sanitizeRendered === 'function'
+                        ? sanitizeRendered(result.html, false)
+                        : (result.html || '');
+                    ref.renderedEl.innerHTML = html;
+                    try { if (typeof highlightRendered === 'function') highlightRendered(ref.renderedEl); } catch (e) {}
+                    try { if (typeof renderMath === 'function') renderMath(ref.renderedEl); } catch (e) {}
+                    ref.renderLoaded = true;
+                    ref.contentEl.style.display = 'none';
+                    ref.renderedEl.style.display = '';
+                    viewToggle.textContent = 'view as text';
+                    ref.showingRendered = true;
+                    if (ref.contentMore) ref.contentMore.style.display = 'none';
+                })
+                .catch(err => {
+                    viewToggle.textContent = 'view rendered';
+                    if (typeof setStatus === 'function') setStatus('Could not render the full response: ' + (err && err.message ? err.message : err));
+                })
+                .finally(() => {
+                ref.renderLoading = false;
+                viewToggle.disabled = false;
+            });
+            return;
+        }
+        ref.contentEl.style.display = 'none';
+        ref.renderedEl.style.display = '';
+        viewToggle.textContent = 'view as text';
+        ref.showingRendered = true;
+        if (ref.contentMore) ref.contentMore.style.display = 'none';
     };
     R.set(n, ref);
     return ref;
@@ -137,6 +198,27 @@ function ensureRound(s, n, model) {
 // intact for copying while always opening formatted responses in rendered view.
 function showRenderedResponse(s, n, html) {
     const r = ensureRound(s, n);
+    // A rendered response replaces the plain view. Flush any pending live
+    // deltas first so the raw text is complete when the view is toggled back.
+    if (typeof flushStreamPaint === 'function') flushStreamPaint(s, n, 'content', true);
+    // A very long response is kept as a bounded plain-text tail. Rendering
+    // it would create another full-size HTML tree, so leave the rendered
+    // view off until a dedicated on-demand renderer exists.
+    if (typeof blockIsPartial === 'function' && blockIsPartial(s, n, 'content')) {
+        // Keep the raw tail resident. The full response can be fetched and
+        // rendered only when the reader asks for it.
+        r.renderOnDemand = true;
+        r.renderLoaded = false;
+        r.contentEl.style.display = '';
+        r.renderedEl.style.display = 'none';
+        r.renderedEl.innerHTML = '';
+        r.showingRendered = false;
+        r.viewToggle.style.display = '';
+        r.viewToggle.disabled = false;
+        r.viewToggle.textContent = 'view rendered';
+        roundData(s, n).contentHtml = '';
+        return;
+    }
     // The server already sanitizes ContentHtml, but storage/history can be
     // poisoned by a writer with access to this machine. If the client
     // sanitizer is available, apply it again before touching innerHTML.
@@ -151,6 +233,10 @@ function showRenderedResponse(s, n, html) {
     r.renderedEl.style.display = '';
     r.viewToggle.textContent = 'view as text';
     r.showingRendered = true;
+    r.renderOnDemand = false;
+    r.renderLoaded = true;
+    r.viewToggle.disabled = false;
+    if (r.contentMore) r.contentMore.style.display = 'none';
     roundData(s, n).contentHtml = safe;
 }
 
@@ -159,6 +245,7 @@ function rawBodyText(r) {
     // stripped so they cannot duplicate or inflate counts: sanitized
     // rendered markdown, raw/pretty toggles and their pretty views
     // (the raw view is the copy source), and the controls themselves.
+    if (typeof materializeShellRaw === 'function') materializeShellRaw(r.body);
     const clone = r.body.cloneNode(true);
     const drop = (selector) => {
         if (typeof clone.querySelectorAll === 'function') {
@@ -173,6 +260,8 @@ function rawBodyText(r) {
     drop('.rendered-body');
     drop('.view-toggle');
     drop('.shell-pretty');
+    drop('.stream-load-earlier');
+    drop('.tool-load-full');
     dropCloneControls(clone);
     return clone.textContent || '';
 }
@@ -324,6 +413,9 @@ function finalizeRound(sid, n) {
     const s = getSession(sid);
     const r = s && s.nodes.rounds.get(n);
     if (!r || r.finalized) return;
+    // Text arrives in batched paints now. Finalize from the complete DOM,
+    // not from a timer that happens to fire after the round ends.
+    if (typeof flushRoundStreamPaints === 'function') flushRoundStreamPaints(sid, n, true);
     r.finalized = true;
     const text = rawBodyText(r);
     const newlineCount = text.split('\n').length;
@@ -365,6 +457,7 @@ function roundData(s, n) {
     if (!s.data.rounds[n]) {
         s.data.rounds[n] = { model: '', thinking: '', content: '', contentHtml: '', toolCalls: [], toolResults: [], toolPreviews: [], evidence: [], metrics: null };
         s.data.order.push(n);
+        if (s.data.maxRound == null || n > s.data.maxRound) s.data.maxRound = n;
     }
     return s.data.rounds[n];
 }

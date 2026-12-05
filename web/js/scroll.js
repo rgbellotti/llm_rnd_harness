@@ -10,6 +10,9 @@
 
 const SCROLL_WINDOW = 8;
 const SCROLL_SHIFT = 4;
+// History/scroll responses carry only this much of a long thinking or
+// response block. The rest is paged through /history/{id}/block.
+const ROUND_BLOCK_TAIL = 32768;
 const SCROLL_ESTIMATE = 280;
 const SCROLL_EDGE = 240;
 const SCROLL_SKIP = { done: 1, run_started: 1, history_status: 1, prompt: 1 };
@@ -56,8 +59,17 @@ function scrollState(s) {
 
 function sessionMaxRound(s) {
     let max = (s.scroll && s.scroll.maxRound) || 0;
+    // roundData keeps this current. Older restored sessions may not have it
+    // yet, so scan once instead of walking the whole order on every delta.
+    if (s.data && s.data.maxRound == null) {
+        const order = (s.data && s.data.order) || [];
+        let found = 0;
+        for (const n of order) if (n > found) found = n;
+        s.data.maxRound = found;
+    }
+    if (s.data && s.data.maxRound > max) max = s.data.maxRound;
     const order = (s.data && s.data.order) || [];
-    for (const n of order) if (n > max) max = n;
+    if (order.length && order[order.length - 1] > max) max = order[order.length - 1];
     const doneRounds = s.data && s.data.doneInfo && s.data.doneInfo.rounds;
     if (doneRounds > max) max = doneRounds;
     return max;
@@ -71,7 +83,9 @@ function scrollRecordingOk(s) {
 }
 
 function sessionNeedsFullHistory(s) {
-    return !!(s && s.runId && s.scroll && s.scroll.engaged);
+    if (!s) return false;
+    if (typeof sessionHasPartialBlocks === 'function' && sessionHasPartialBlocks(s)) return true;
+    return !!(s.runId && s.scroll && s.scroll.engaged);
 }
 
 function isHotRound(s, n) {
@@ -224,17 +238,29 @@ function knownHeight(s, n) {
 function updateSpacers(s) {
     const sc = s.scroll;
     if (!sc || !s.nodes || !s.nodes.spacerTop) return;
+    // Live tail maintenance calls this on every delta. The heights only
+    // change when the window moves or a round is measured, so do not walk
+    // the whole round range and rewrite the same styles for every token.
+    if (sc.spacerFrom === sc.from && sc.spacerTo === sc.to
+        && sc.spacerMax === sc.maxRound && sc.spacerEngaged === sc.engaged) return;
     let above = 0;
     for (let n = 1; n < sc.from; n++) above += knownHeight(s, n);
     let below = 0;
     for (let n = sc.to + 1; n <= sc.maxRound; n++) below += knownHeight(s, n);
     setSpacer(s.nodes.spacerTop, s.nodes.spacerNoteTop, sc.engaged ? above : 0);
     setSpacer(s.nodes.spacerBottom, s.nodes.spacerNoteBottom, sc.engaged ? below : 0);
+    sc.spacerFrom = sc.from;
+    sc.spacerTo = sc.to;
+    sc.spacerMax = sc.maxRound;
+    sc.spacerEngaged = sc.engaged;
 }
 
 function rememberHeight(s, n, sec) {
     if (!sec || !(sec.offsetHeight > 0)) return;
-    scrollState(s).heights[n] = sec.offsetHeight;
+    const sc = scrollState(s);
+    if (sc.heights[n] === sec.offsetHeight) return;
+    sc.heights[n] = sec.offsetHeight;
+    sc.spacerFrom = undefined;
 }
 
 function evictRoundData(s, n) {
@@ -257,6 +283,7 @@ function reviveRound(s, n) {
         s.data.order.push(n);
         s.data.order.sort((a, b) => a - b);
     }
+    if (s.data.maxRound == null || n > s.data.maxRound) s.data.maxRound = n;
 }
 
 function unmountRound(s, n) {
@@ -351,7 +378,7 @@ function mountRoundFromData(s, n) {
         r.det.open = true;
     }
     if (data.content) r.contentEl.textContent = show(data.content);
-    if (typeof appendStoredTools === 'function') appendStoredTools(r, data, (typeof commentTagOf === 'function' ? commentTagOf(s) : ''));
+    if (typeof appendStoredTools === 'function') appendStoredTools(r, data, (typeof commentTagOf === 'function' ? commentTagOf(s) : ''), s, n);
     if (data.metrics) {
         const m = data.metrics;
         const md = document.createElement('div');
@@ -366,6 +393,10 @@ function mountRoundFromData(s, n) {
     }
     if (data.contextBudgets && data.contextBudgets.length && typeof paintContextBudgetNotes === 'function') {
         paintContextBudgetNotes(r, data.contextBudgets);
+    }
+    if (typeof syncBlockMore === 'function') {
+        syncBlockMore(s, n, 'thinking');
+        syncBlockMore(s, n, 'content');
     }
     if (data.contentHtml && typeof showRenderedResponse === 'function') showRenderedResponse(s, n, data.contentHtml);
 }
@@ -469,6 +500,7 @@ async function fetchRoundWindow(runId, from, to, tail) {
     let url = '/history/' + encodeURIComponent(runId) + '/rounds?';
     if (tail) url += 'tail=' + encodeURIComponent(tail);
     else url += 'from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to);
+    url += '&block_tail=' + ROUND_BLOCK_TAIL;
     const res = await apiFetch(url);
     if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
     return res.json();
@@ -508,6 +540,7 @@ function maintainScrollTail(s) {
     sc.maxRound = sessionMaxRound(s);
     if (sc.maxRound <= SCROLL_WINDOW) return;
     ensureScrollListener();
+    const wasEngaged = sc.engaged;
     if (!sc.engaged) {
         sc.engaged = true;
         sc.from = 1;
@@ -528,9 +561,12 @@ function maintainScrollTail(s) {
         return;
     }
     const range = tailRange(sc.maxRound);
-    if (s.nodes.chain && range.from === sc.from && range.to === sc.to) updateSpacers(s);
+    const rangeChanged = !(s.nodes.chain && range.from === sc.from && range.to === sc.to);
+    if (!rangeChanged) updateSpacers(s);
     else paintWindow(s, range.from, range.to, []);
-    pinFollow(s);
+    // Pinning reads the full document height. Only do it when the window
+    // actually moved; ordinary tail deltas are handled by maybeScroll.
+    if (rangeChanged || !wasEngaged) pinFollow(s);
 }
 
 function edgeVisible(el, edge) {
@@ -769,13 +805,22 @@ function keptBudgetLines(primary, fallback) {
 }
 async function fullSession(s) {
     if (!sessionNeedsFullHistory(s)) return s;
+    let doc = null;
     const res = await apiFetch('/history/' + encodeURIComponent(s.runId));
-    if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
-    const doc = await res.json();
+    if (res.ok) doc = await res.json();
+    else {
+        // An unrecorded run has no history row. Its live blocks are still
+        // available for this process, so full-text operations can use them.
+        const offline = typeof cachedConfig !== 'undefined' && cachedConfig
+            && cachedConfig.history_recording === false;
+        if (!offline || typeof sessionHasPartialBlocks !== 'function' || !sessionHasPartialBlocks(s)) {
+            throw new Error(await res.text() || ('HTTP ' + res.status));
+        }
+    }
     const built = {
         id: 'full-' + s.runId,
         num: s.num,
-        prompt: s.prompt || (doc.run && doc.run.prompt) || '',
+        prompt: s.prompt || (doc && doc.run && doc.run.prompt) || '',
         status: s.status,
         statusText: s.statusText || '',
         createdAt: s.createdAt,
@@ -789,28 +834,90 @@ async function fullSession(s) {
             doneInfo: (s.data && s.data.doneInfo) || null
         },
         nodes: { container: document.createElement('div'), rounds: new Map() },
-        scroll: { silent: true, engaged: false, follow: true, heights: {}, maxRound: 0 }
+        scroll: { silent: true, engaged: false, follow: true, heights: {}, maxRound: 0 },
+        // Full export/continue replay must not re-tail tool payloads.
+        keepFullBlocks: true
     };
-    if (doc.run && typeof validCommentTag === 'function') {
-        const tag = validCommentTag(doc.run.comment_tag);
-        if (tag) built.commentTag = tag;
-    }
-    replayHistoryEvents(built, doc.events || [], true);
-    for (const e of (doc.events || [])) {
-        if (e.type === 'prompt' && e.hid) { built.promptHid = e.hid; break; }
+    if (doc) {
+        if (doc.run && typeof validCommentTag === 'function') {
+            const tag = validCommentTag(doc.run.comment_tag);
+            if (tag) built.commentTag = tag;
+        }
+        replayHistoryEvents(built, doc.events || [], true);
+        for (const e of (doc.events || [])) {
+            if (e.type === 'prompt' && e.hid) { built.promptHid = e.hid; break; }
+        }
+    } else {
+        // Seed the parts of an unrecorded run the browser still owns; the
+        // partial blocks are hydrated from the live store below. Tool
+        // outputs have no live range store, so a partial tool block cannot
+        // be completed offline; fail rather than exporting a tail.
+        for (const n of ((s.data && s.data.order) || [])) {
+            if (typeof roundHasPartialTool === 'function' && roundHasPartialTool(s, n)) {
+                throw new Error('Full tool history is unavailable for this run.');
+            }
+        }
+        built.data.order = ((s.data && s.data.order) || []).slice();
+        for (const n of built.data.order) {
+            const r = s.data.rounds[n];
+            if (!r || r.evicted) continue;
+            built.data.rounds[n] = {
+                model: r.model || '', thinking: r.thinking || '', content: r.content || '',
+                contentHtml: r.contentHtml || '', thinkingHid: r.thinkingHid || null,
+                contentHid: r.contentHid || null, toolCalls: r.toolCalls || [],
+                toolResults: r.toolResults || [], toolPreviews: r.toolPreviews || [],
+                evidence: r.evidence || [], metrics: r.metrics || null,
+                contextBudgets: r.contextBudgets || [], blocks: r.blocks || null
+            };
+        }
     }
     if (s.promptHid && !built.promptHid) built.promptHid = s.promptHid;
+    // A live block can be longer than the browser tail, and an in-flight
+    // block has no completed history event yet. Pull the full text only for
+    // the explicit operation that needs it (export/continue/copy-full).
+    const hydrate = [];
+    for (const n of ((s.data && s.data.order) || [])) {
+        const r = s.data.rounds[n];
+        if (!r || r.evicted) continue;
+        for (const kind of ['thinking', 'content']) {
+            if (typeof blockIsPartial !== 'function' || !blockIsPartial(s, n, kind)) continue;
+            if (typeof fetchFullBlock !== 'function') continue;
+            hydrate.push(fetchFullBlock(s, n, kind).then(full => {
+                if (!full) return;
+                const target = roundData(built, n);
+                target[kind] = full.text;
+                if (full.hid) {
+                    if (kind === 'thinking') target.thinkingHid = full.hid;
+                    else target.contentHid = full.hid;
+                }
+            }));
+        }
+    }
+    if (hydrate.length) {
+        await Promise.all(hydrate);
+        built.data.order.sort((a, b) => a - b);
+    }
     for (const n of ((s.data && s.data.order) || [])) {
         const r = s.data.rounds[n];
         if (!r || r.evicted) continue;
         const replayed = built.data.rounds[n] || {};
+        const thinkingPartial = typeof blockIsPartial === 'function' && blockIsPartial(s, n, 'thinking');
+        const contentPartial = typeof blockIsPartial === 'function' && blockIsPartial(s, n, 'content');
+        const toolsPartial = typeof roundHasPartialTool === 'function' && roundHasPartialTool(s, n);
         built.data.rounds[n] = {
-            model: r.model || '', thinking: r.thinking || '', content: r.content || '', contentHtml: r.contentHtml || '',
+            model: r.model || '',
+            thinking: (thinkingPartial ? replayed.thinking : r.thinking) || '',
+            content: (contentPartial ? replayed.content : r.content) || '',
+            contentHtml: (contentPartial ? replayed.contentHtml : r.contentHtml) || '',
             thinkingHid: r.thinkingHid || replayed.thinkingHid || null,
             contentHid: r.contentHid || replayed.contentHid || null,
-            toolCalls: r.toolCalls || [], toolResults: r.toolResults || [], toolPreviews: r.toolPreviews || [],
-            evidence: r.evidence || [], metrics: r.metrics || null,
-            contextBudgets: keptBudgetLines(r.contextBudgets, replayed.contextBudgets)
+            toolCalls: toolsPartial ? (replayed.toolCalls || []) : (r.toolCalls || []),
+            toolResults: toolsPartial ? (replayed.toolResults || []) : (r.toolResults || []),
+            toolPreviews: toolsPartial ? (replayed.toolPreviews || []) : (r.toolPreviews || []),
+            evidence: toolsPartial ? (replayed.evidence || []) : (r.evidence || []),
+            metrics: r.metrics || null,
+            contextBudgets: keptBudgetLines(r.contextBudgets, replayed.contextBudgets),
+            blocks: replayed.blocks || null
         };
         copyMissingHids(built.data.rounds[n].toolCalls, replayed.toolCalls);
         copyMissingHids(built.data.rounds[n].toolResults, replayed.toolResults);

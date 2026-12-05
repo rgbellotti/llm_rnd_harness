@@ -790,7 +790,9 @@ function curateRound(s, n) {
         if (!String(text).trim()) { setStatus('Nothing to add to the prompt.'); return; }
         appendCurated(text);
     };
-    if (s && s.data && s.data.rounds && s.data.rounds[n] && String(roundPlainText(s, n)).trim()) load(s);
+    const partial = (typeof roundHasPartialBlock === 'function' && roundHasPartialBlock(s, n))
+        || (typeof roundHasPartialTool === 'function' && roundHasPartialTool(s, n));
+    if (!partial && s && s.data && s.data.rounds && s.data.rounds[n] && String(roundPlainText(s, n)).trim()) load(s);
     else if (typeof withFullSession === 'function') withFullSession(s, load);
     else load(s);
 }
@@ -802,7 +804,8 @@ function curateResponse(s, n) {
         if (!r.content) { setStatus('Nothing to add to the prompt.'); return; }
         appendCurated('==== RESPONSE (round ' + n + ') ====\n' + show(r.content) + '\n');
     };
-    if (s && s.data && s.data.rounds && s.data.rounds[n] && s.data.rounds[n].content) load(s);
+    const partial = typeof blockIsPartial === 'function' && blockIsPartial(s, n, 'content');
+    if (!partial && s && s.data && s.data.rounds && s.data.rounds[n] && s.data.rounds[n].content) load(s);
     else if (typeof withFullSession === 'function') withFullSession(s, load);
     else load(s);
 }

@@ -480,7 +480,8 @@ async function openHistory(id) {
     let doc;
     try {
         const tail = (typeof SCROLL_WINDOW === 'number') ? SCROLL_WINDOW : 8;
-        const res = await apiFetch('/history/' + encodeURIComponent(id) + '/rounds?tail=' + tail);
+        const blockTail = (typeof ROUND_BLOCK_TAIL === 'number') ? ROUND_BLOCK_TAIL : 32768;
+        const res = await apiFetch('/history/' + encodeURIComponent(id) + '/rounds?tail=' + tail + '&block_tail=' + blockTail);
         if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
         doc = await res.json();
     } catch (e) {

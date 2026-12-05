@@ -174,6 +174,8 @@ function splitChainView(s) {
         h.textContent = (s.runError && answerText === s.runError) ? '▶ RUN STOPPED' : '▶ FINAL RESPONSE';
         const body = document.createElement('div');
         body.className = 'round-body response-body';
+        if (r.contentMore) body.appendChild(r.contentMore);
+        if (r.viewToggle) body.appendChild(r.viewToggle);
         body.appendChild(r.contentEl);
         body.appendChild(r.renderedEl);
         head.appendChild(h);
@@ -212,7 +214,10 @@ function splitChainView(s) {
         answer.appendChild(head);
         answer.appendChild(body);
         responsePane.appendChild(answer);
-        copyBtn.onclick = () => copyText(rawBodyText({ body }), copyBtn);
+        copyBtn.onclick = () => {
+            if (typeof copyResponseText === 'function') copyResponseText(s, lastN, copyBtn, body);
+            else copyText(rawBodyText({ body }), copyBtn);
+        };
         // Leave a pointer in the vacated round so diagnostics stays navigable.
         if (r.body) {
             const note = document.createElement('div');

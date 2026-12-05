@@ -16,9 +16,10 @@ use crate::config::{AppState, InstalledModels, current_model, installed_models, 
 // module contract (plain script, no bundler): core -> icon -> tabs ->
 // tooltest -> vim -> modelmenu -> rounds -> subtabs -> prompt -> approval ->
 // prism-manual -> vendored Prism core + languages -> vendored KaTeX ->
-// highlight -> stream -> scroll -> storage -> history -> memory -> decision
-// -> workspace -> boot. Prism is vendored under `web/vendor/` (no CDN,
-// offline-safe); `prism-manual.js` must precede the core.
+// highlight -> stream -> scroll -> blockwindow -> toolwindow -> storage ->
+// history -> memory -> decision -> workspace -> boot. Prism is vendored
+// under `web/vendor/` (no CDN, offline-safe); `prism-manual.js` must
+// precede the core.
 // `WEB_JS_FILES` must stay in the same order as `APP_JS`.
 pub(crate) const TEMPLATE: &str = include_str!("../web/index.html");
 pub(crate) const STYLE: &str = include_str!("../web/style.css");
@@ -70,6 +71,8 @@ pub(crate) const APP_JS: &str = concat!(
     include_str!("../web/js/highlight.js"),
     include_str!("../web/js/stream.js"),
     include_str!("../web/js/scroll.js"),
+    include_str!("../web/js/blockwindow.js"),
+    include_str!("../web/js/toolwindow.js"),
     include_str!("../web/js/storage.js"),
     include_str!("../web/js/history.js"),
     include_str!("../web/js/memory.js"),
@@ -118,6 +121,8 @@ pub(crate) const WEB_JS_FILES: &[&str] = &[
     "web/js/highlight.js",
     "web/js/stream.js",
     "web/js/scroll.js",
+    "web/js/blockwindow.js",
+    "web/js/toolwindow.js",
     "web/js/storage.js",
     "web/js/history.js",
     "web/js/memory.js",

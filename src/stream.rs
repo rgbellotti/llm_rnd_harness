@@ -1970,17 +1970,19 @@ pub(crate) async fn run_tool_loop(
                     if !chunk.content.is_empty() {
                         let delta = chunk.content.clone();
                         content_acc.push_str(&delta);
+                        crate::live_blocks::LIVE_BLOCKS.append(&ctx.run_id, round, "content", &delta);
                         if !ctx
                             .emit_quiet(&StreamEvent::ContentDelta { round, text: delta })
                             .await
                         {
                             // Preserve what was streamed before the disconnect.
                             if !content_acc.is_empty() {
-                                ctx.record(
+                                let hid = ctx.record(
                                     "content_delta",
                                     serde_json::json!({ "text": content_acc.clone() }),
                                 )
                                 .await;
+                                crate::live_blocks::LIVE_BLOCKS.finish(&ctx.run_id, round, "content", hid.is_some());
                             }
                             ctx.abort("Client disconnected — run aborted.").await;
                             return;
@@ -2007,23 +2009,26 @@ pub(crate) async fn run_tool_loop(
                         } else {
                             thinking_acc.push_str(thinking);
                         }
-                        if !suffix.is_empty()
-                            && !ctx
+                        if !suffix.is_empty() {
+                            crate::live_blocks::LIVE_BLOCKS.append(&ctx.run_id, round, "thinking", suffix);
+                            if !ctx
                                 .emit_quiet(&StreamEvent::ThinkingDelta {
                                     round,
                                     text: suffix.to_string(),
                                 })
                                 .await
-                        {
-                            if !thinking_acc.is_empty() {
-                                ctx.record(
-                                    "thinking_delta",
-                                    serde_json::json!({ "text": thinking_acc.clone() }),
-                                )
-                                .await;
+                            {
+                                if !thinking_acc.is_empty() {
+                                    let hid = ctx.record(
+                                        "thinking_delta",
+                                        serde_json::json!({ "text": thinking_acc.clone() }),
+                                    )
+                                    .await;
+                                    crate::live_blocks::LIVE_BLOCKS.finish(&ctx.run_id, round, "thinking", hid.is_some());
+                                }
+                                ctx.abort("Client disconnected — run aborted.").await;
+                                return;
                             }
-                            ctx.abort("Client disconnected — run aborted.").await;
-                            return;
                         }
                     }
                     // Ollama emits call batches as deltas, just like content.
@@ -2100,6 +2105,7 @@ pub(crate) async fn run_tool_loop(
                     round_model = resp.model.clone();
                     if !resp.message.content.is_empty() {
                         content_acc = resp.message.content.clone();
+                        crate::live_blocks::LIVE_BLOCKS.append(&ctx.run_id, round, "content", &content_acc);
                         if !ctx
                             .emit(&StreamEvent::ContentDelta {
                                 round,
@@ -2114,6 +2120,7 @@ pub(crate) async fn run_tool_loop(
                         && !t.is_empty()
                     {
                         thinking_acc = t.clone();
+                        crate::live_blocks::LIVE_BLOCKS.append(&ctx.run_id, round, "thinking", &t);
                         if !ctx
                             .emit_quiet(&StreamEvent::ThinkingDelta { round, text: t })
                             .await
@@ -2192,18 +2199,20 @@ pub(crate) async fn run_tool_loop(
         // Full accumulated text per round (deltas are live-only). Stored
         // under the wire names so replay renders through the same cases.
         if !thinking_acc.is_empty() {
-            ctx.record(
+            let hid = ctx.record(
                 "thinking_delta",
                 serde_json::json!({ "text": thinking_acc.clone() }),
             )
             .await;
+            crate::live_blocks::LIVE_BLOCKS.finish(&ctx.run_id, round, "thinking", hid.is_some());
         }
         if !content_acc.is_empty() {
-            ctx.record(
+            let hid = ctx.record(
                 "content_delta",
                 serde_json::json!({ "text": content_acc.clone() }),
             )
             .await;
+            crate::live_blocks::LIVE_BLOCKS.finish(&ctx.run_id, round, "content", hid.is_some());
         }
 
         if skipped_reason.is_some() {

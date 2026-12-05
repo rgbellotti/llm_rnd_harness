@@ -422,6 +422,7 @@ impl HistoryDb {
         from: Option<i64>,
         to: Option<i64>,
         tail: Option<i64>,
+        block_tail: Option<usize>,
     ) -> Option<Value> {
         let id = id.to_string();
         self.with_conn("round_window", move |conn| {
@@ -451,12 +452,80 @@ impl HistoryDb {
                 events.append(&mut slice);
             }
             events.sort_by_key(|event| event.get("seq").and_then(|seq| seq.as_i64()).unwrap_or(0));
+            if let Some(limit) = block_tail {
+                truncate_block_events(&mut events, limit);
+            }
             Ok(Some(serde_json::json!({
                 "run": run,
                 "max_round": max_round,
                 "from": from,
                 "to": to,
                 "events": events,
+            })))
+        })
+        .await
+        .flatten()
+    }
+
+    /// One bounded slice of a recorded thinking/content block. The full event
+    /// stays in history for replay and export; this is the read path the
+    /// browser uses to keep only a visible window in memory.
+    pub(crate) async fn block_range(
+        &self,
+        id: &str,
+        round: i64,
+        kind: &'static str,
+        offset: Option<usize>,
+        limit: usize,
+        tail: bool,
+        before: Option<usize>,
+    ) -> Option<Value> {
+        let id = id.to_string();
+        self.with_conn("block_range", move |conn| {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+            let (current, legacy) = match kind {
+                "thinking" => ("thinking_delta", "thinking"),
+                "content" => ("content_delta", "content"),
+                _ => return Ok(None),
+            };
+            let mut stmt = conn.prepare(
+                "SELECT id, payload FROM events
+                 WHERE run_id = ?1 AND round = ?2 AND (type = ?3 OR type = ?4)
+                 ORDER BY seq",
+            )?;
+            let mut text = String::new();
+            let mut hid = 0i64;
+            let mut found = false;
+            let rows = stmt.query_map(params![id, round, current, legacy], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (row_hid, payload) = row?;
+                let value: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+                if let Some(part) = value.get("text").and_then(|text| text.as_str()) {
+                    text.push_str(part);
+                    hid = row_hid;
+                    found = true;
+                }
+            }
+            if !found {
+                return Ok(None);
+            }
+            let slice = crate::live_blocks::slice_block(&text, true, offset, limit, tail, before);
+            Ok(Some(serde_json::json!({
+                "hid": hid,
+                "text": slice.text,
+                "start": slice.start,
+                "end": slice.end,
+                "total": slice.total,
+                "complete": slice.complete,
             })))
         })
         .await
@@ -1234,6 +1303,102 @@ fn resolve_round_range(
     (start, end)
 }
 
+/// Replace long block payloads with a tail and the metadata the browser
+/// needs to page the rest. Short blocks stay byte-identical so normal
+/// history replay is unchanged. Rendered HTML for a truncated response is
+/// omitted: it is a second full-size copy and can be rendered on demand.
+/// Tool calls and outputs get the same treatment: a tail or a placeholder,
+/// with the full event available by its HID.
+fn truncate_block_events(events: &mut Vec<Value>, limit: usize) {
+    let mut truncated_content = std::collections::HashSet::new();
+    for event in events.iter_mut() {
+        let typ = event.get("type").and_then(|value| value.as_str()).unwrap_or("");
+        let kind = match typ {
+            "thinking_delta" | "thinking" => "thinking",
+            "content_delta" | "content" => "content",
+            _ => continue,
+        };
+        let Some(payload) = event.get_mut("payload").and_then(|value| value.as_object_mut()) else {
+            continue;
+        };
+        let Some(text) = payload
+            .get("text")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if text.len() <= limit {
+            continue;
+        }
+        let slice = crate::live_blocks::slice_block(&text, true, None, limit, true, None);
+        payload.insert("text".to_string(), Value::String(slice.text));
+        payload.insert("block_start".to_string(), Value::from(slice.start));
+        payload.insert("block_total".to_string(), Value::from(slice.total));
+        payload.insert("block_complete".to_string(), Value::Bool(true));
+        if kind == "content" {
+            let round = event.get("round").and_then(|value| value.as_i64()).unwrap_or(0);
+            truncated_content.insert(round);
+        }
+    }
+    for event in events.iter_mut() {
+        let typ = event
+            .get("type")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        if typ != "tool_call" && typ != "tool_preview" && typ != "tool_result" {
+            continue;
+        }
+        let Some(payload) = event.get_mut("payload").and_then(|value| value.as_object_mut()) else {
+            continue;
+        };
+        if typ == "tool_call" {
+            let args = payload.get("arguments").cloned().unwrap_or_else(|| Value::Object(Default::default()));
+            let text = serde_json::to_string(&args).unwrap_or_default();
+            if text.len() <= limit {
+                continue;
+            }
+            payload.insert("arguments".to_string(), Value::Object(Default::default()));
+            payload.insert("block_kind".to_string(), Value::String(typ.to_string()));
+            payload.insert("block_start".to_string(), Value::from(0));
+            payload.insert("block_total".to_string(), Value::from(text.len()));
+            continue;
+        }
+        let Some(output) = payload
+            .get("output")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if output.len() <= limit {
+            continue;
+        }
+        let slice = crate::live_blocks::slice_block(&output, true, None, limit, true, None);
+        payload.insert("output".to_string(), Value::String(slice.text));
+        payload.insert("block_kind".to_string(), Value::String(typ.to_string()));
+        payload.insert("block_start".to_string(), Value::from(slice.start));
+        payload.insert("block_total".to_string(), Value::from(slice.total));
+    }
+    let html_cap = limit.saturating_mul(4).max(64 * 1024);
+    events.retain(|event| {
+        if event.get("type").and_then(|value| value.as_str()) != Some("content_html") {
+            return true;
+        }
+        let round = event.get("round").and_then(|value| value.as_i64()).unwrap_or(0);
+        if truncated_content.contains(&round) {
+            return false;
+        }
+        event
+            .get("payload")
+            .and_then(|payload| payload.get("html"))
+            .and_then(|html| html.as_str())
+            .map(|html| html.len() <= html_cap)
+            .unwrap_or(true)
+    });
+}
+
 fn select_run(conn: &Connection, id: &str) -> Result<Option<Value>, rusqlite::Error> {
     let mut stmt = conn.prepare(
         "SELECT id, title, created_at, model, prompt, status, totals_prompt,
@@ -1803,6 +1968,144 @@ mod history_tests {
     }
 
     #[tokio::test]
+    async fn block_ranges_are_bounded_and_utf8_safe() {
+        let db = test_db("block_range.db");
+        db.create_run("run-br", "t", "m", "p", &[], &[], "").await;
+        let text = "a😀b".repeat(1000);
+        db.add_event(
+            "run-br",
+            1,
+            "thinking_delta",
+            1,
+            &serde_json::json!({ "text": text }),
+        )
+        .await;
+        let slice = db
+            .block_range("run-br", 1, "thinking", Some(1), 2, false, None)
+            .await
+            .expect("block slice");
+        assert_eq!(slice["text"], "😀");
+        assert_eq!(slice["start"], 1);
+        assert_eq!(slice["end"], 5);
+        assert_eq!(slice["total"], 6000);
+        assert!(slice["hid"].as_i64().unwrap() > 0);
+
+        let tail = db
+            .block_range("run-br", 1, "thinking", None, 1, true, None)
+            .await
+            .expect("tail slice");
+        assert_eq!(tail["text"], "b");
+        assert_eq!(tail["start"], 5999);
+        assert_eq!(tail["end"], 6000);
+
+        let before = db
+            .block_range("run-br", 1, "thinking", None, 2, false, Some(5))
+            .await
+            .expect("before slice");
+        assert_eq!(before["text"], "😀");
+        assert_eq!(before["start"], 1);
+        assert_eq!(before["end"], 5);
+
+        assert!(db
+            .block_range("run-br", 2, "thinking", None, 10, false, None)
+            .await
+            .is_none());
+        assert!(db
+            .block_range("missing", 1, "thinking", None, 10, false, None)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn round_window_can_return_block_tails() {
+        let db = test_db("round_window_tails.db");
+        db.create_run("run-wt", "t", "m", "p", &[], &[], "").await;
+        db.add_event(
+            "run-wt",
+            1,
+            "thinking_delta",
+            1,
+            &serde_json::json!({ "text": "abcdefghij" }),
+        )
+        .await;
+        db.add_event(
+            "run-wt",
+            2,
+            "content_delta",
+            1,
+            &serde_json::json!({ "text": "hello world" }),
+        )
+        .await;
+        db.add_event(
+            "run-wt",
+            3,
+            "content_html",
+            1,
+            &serde_json::json!({ "html": "<p>hello world</p>" }),
+        )
+        .await;
+        let doc = db
+            .round_window("run-wt", None, None, Some(8), Some(4))
+            .await
+            .expect("window");
+        let events = doc["events"].as_array().unwrap();
+        let thinking = events
+            .iter()
+            .find(|event| event["type"] == "thinking_delta")
+            .unwrap();
+        assert_eq!(thinking["payload"]["text"], "ghij");
+        assert_eq!(thinking["payload"]["block_start"], 6);
+        assert_eq!(thinking["payload"]["block_total"], 10);
+        assert_eq!(thinking["payload"]["block_complete"], true);
+        let content = events
+            .iter()
+            .find(|event| event["type"] == "content_delta")
+            .unwrap();
+        assert_eq!(content["payload"]["text"], "orld");
+        assert_eq!(content["payload"]["block_start"], 7);
+        assert!(
+            !events.iter().any(|event| event["type"] == "content_html"),
+            "the full rendered copy is not sent with a truncated response"
+        );
+    }
+
+    #[tokio::test]
+    async fn round_window_tails_tool_payloads() {
+        let db = test_db("round_window_tools.db");
+        db.create_run("run-wt2", "t", "m", "p", &[], &[], "").await;
+        db.add_event(
+            "run-wt2",
+            1,
+            "tool_call",
+            1,
+            &serde_json::json!({ "name": "run_cmd", "arguments": { "command": "abcdefghij" } }),
+        )
+        .await;
+        db.add_event(
+            "run-wt2",
+            2,
+            "tool_result",
+            1,
+            &serde_json::json!({ "name": "run_cmd", "output": "abcdefghij", "duration_ms": 4 }),
+        )
+        .await;
+        let doc = db
+            .round_window("run-wt2", None, None, Some(8), Some(4))
+            .await
+            .expect("window");
+        let events = doc["events"].as_array().unwrap();
+        let call = events.iter().find(|event| event["type"] == "tool_call").unwrap();
+        assert_eq!(call["payload"]["arguments"], serde_json::json!({}));
+        assert_eq!(call["payload"]["block_kind"], "tool_call");
+        assert_eq!(call["payload"]["block_total"], 24);
+        let result = events.iter().find(|event| event["type"] == "tool_result").unwrap();
+        assert_eq!(result["payload"]["output"], "ghij");
+        assert_eq!(result["payload"]["block_start"], 6);
+        assert_eq!(result["payload"]["block_total"], 10);
+        assert_eq!(result["payload"]["block_kind"], "tool_result");
+    }
+
+    #[tokio::test]
     async fn event_row_id_is_the_recall_address() {
         let db = test_db("hid-recall.db");
         db.create_run("run-h", "t", "m", "p", &[], &[], "abc123def456")
@@ -1832,7 +2135,7 @@ mod history_tests {
         assert!(db.get_event(0).await.flatten().is_none());
         assert!(db.get_event(9_000_000).await.flatten().is_none());
         assert!(db.failure_reason().is_none());
-        let window = db.round_window("run-h", Some(1), Some(1), None).await.unwrap();
+        let window = db.round_window("run-h", Some(1), Some(1), None, None).await.unwrap();
         assert_eq!(window["events"][1]["hid"], second);
     }
 
@@ -1996,7 +2299,7 @@ mod history_tests {
         .await;
 
         let tail = db
-            .round_window("run-w", None, None, Some(8))
+            .round_window("run-w", None, None, Some(8), None)
             .await
             .expect("tail window");
         assert_eq!(tail["max_round"], 20);
@@ -2016,7 +2319,7 @@ mod history_tests {
         );
 
         let wide = db
-            .round_window("run-w", Some(1), Some(100), None)
+            .round_window("run-w", Some(1), Some(100), None, None)
             .await
             .expect("clamped span");
         assert_eq!(wide["from"], 1);
@@ -2026,7 +2329,7 @@ mod history_tests {
         assert_eq!(wide_events.last().unwrap()["round"], 16);
 
         let end = db
-            .round_window("run-w", Some(18), Some(40), None)
+            .round_window("run-w", Some(18), Some(40), None, None)
             .await
             .expect("clamped to max");
         assert_eq!(end["from"], 18);
@@ -2034,7 +2337,7 @@ mod history_tests {
         assert_eq!(end["events"].as_array().unwrap().len(), 4);
 
         let empty = db
-            .round_window("run-w", Some(5), Some(4), None)
+            .round_window("run-w", Some(5), Some(4), None, None)
             .await
             .expect("empty positive range still returns the run");
         assert!(empty["to"].as_i64().unwrap() < empty["from"].as_i64().unwrap());
@@ -2046,12 +2349,12 @@ mod history_tests {
                 .all(|event| event["round"] == 0)
         );
 
-        let bare = db.round_window("run-w", None, None, None).await.unwrap();
+        let bare = db.round_window("run-w", None, None, None, None).await.unwrap();
         assert_eq!(bare["from"], 13);
         assert_eq!(bare["to"], 20);
 
         assert!(
-            db.round_window("missing", Some(1), Some(2), None)
+            db.round_window("missing", Some(1), Some(2), None, None)
                 .await
                 .is_none()
         );

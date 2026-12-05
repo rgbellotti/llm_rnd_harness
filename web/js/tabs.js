@@ -1537,6 +1537,7 @@ function finishSession(s, status, ev) {
         box.disabled = true;
         refreshPromptBox();
     }
+    if (typeof flushSessionStreamPaints === 'function') flushSessionStreamPaints(s, true);
     splitChainView(s);
     if (runningSid === s.id) runningSid = null;
     restoreStoredRole();

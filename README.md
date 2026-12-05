@@ -1,4 +1,4 @@
-# llm_rnd_harness v0.1
+# llm_rnd_harness v0.1.1
 
 A local, single-user web harness for LLM research and diagnostics. It drives
 a model through chain-able tool-calling sessions. The model can run `bash`

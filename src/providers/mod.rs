@@ -696,7 +696,7 @@ mod tests {
         assert_eq!(opencode::SPEC.conversation_id_prefix, Some("ses_"));
         assert_eq!(
             opencode::SPEC.request_headers,
-            [("User-Agent", "llm-rnd-harness/0.1.0")]
+            [("User-Agent", "llm-rnd-harness/0.1.1")]
         );
     }
 

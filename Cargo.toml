@@ -1,6 +1,6 @@
 [package]
 name = "llm_rnd_harness"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A local, single-user LLM research and diagnostics harness: every tool call waits for a person's approval."
 license = "MIT"

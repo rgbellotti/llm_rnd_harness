@@ -853,6 +853,8 @@ pub(crate) struct HistoryRoundsQuery {
     to: Option<i64>,
     #[serde(default)]
     tail: Option<i64>,
+    #[serde(default)]
+    block_tail: Option<usize>,
 }
 
 /// A scroll window of one recorded run. The full transcript stays on
@@ -864,7 +866,13 @@ pub(crate) async fn history_rounds_handler(
 ) -> impl IntoResponse {
     match state
         .history
-        .round_window(&id, query.from, query.to, query.tail)
+        .round_window(
+            &id,
+            query.from,
+            query.to,
+            query.tail,
+            query.block_tail.map(|limit| limit.min(256 * 1024)),
+        )
         .await
     {
         Some(mut doc) => {
@@ -872,6 +880,72 @@ pub(crate) async fn history_rounds_handler(
             Json(doc).into_response()
         }
         None => (StatusCode::NOT_FOUND, "No such recorded run.".to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HistoryBlockQuery {
+    #[serde(default)]
+    round: Option<i64>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    tail: Option<bool>,
+    #[serde(default)]
+    before: Option<usize>,
+}
+
+/// One bounded text slice of a thinking or content block. Live blocks come
+/// from the streaming loop; completed recorded blocks come from history.
+pub(crate) async fn history_block_handler(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<HistoryBlockQuery>,
+) -> impl IntoResponse {
+    const DEFAULT_LIMIT: usize = 256 * 1024;
+    const MAX_LIMIT: usize = 1024 * 1024;
+
+    let round = match query.round {
+        Some(round) if round > 0 => round as usize,
+        _ => return (StatusCode::BAD_REQUEST, "round must be a positive integer").into_response(),
+    };
+    let kind: &'static str = match query.kind.as_deref() {
+        Some("thinking") => "thinking",
+        Some("content") => "content",
+        _ => return (StatusCode::BAD_REQUEST, "kind must be thinking or content").into_response(),
+    };
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    let tail = query.tail.unwrap_or(false);
+    if let Some(slice) = crate::live_blocks::LIVE_BLOCKS.range(
+        &id,
+        round,
+        kind,
+        query.offset,
+        limit,
+        tail,
+        query.before,
+    ) {
+        return Json(serde_json::json!({
+            "hid": null,
+            "text": slice.text,
+            "start": slice.start,
+            "end": slice.end,
+            "total": slice.total,
+            "complete": slice.complete,
+        }))
+        .into_response();
+    }
+    match state
+        .history
+        .block_range(&id, round as i64, kind, query.offset, limit, tail, query.before)
+        .await
+    {
+        Some(doc) => Json(doc).into_response(),
+        None => (StatusCode::NOT_FOUND, "No such recorded block.").into_response(),
     }
 }
 
@@ -1982,6 +2056,75 @@ mod interaction_tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(text.contains("Session history is unavailable"), "{text}");
         assert_eq!(state.semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_live_block_range_is_served_from_the_stream_store() {
+        crate::live_blocks::LIVE_BLOCKS.append("run-live-range", 2, "thinking", "hello world");
+        let response = history_block_handler(
+            State(test_state(":memory:")),
+            axum::extract::Path("run-live-range".to_string()),
+            axum::extract::Query(HistoryBlockQuery {
+                round: Some(2),
+                kind: Some("thinking".to_string()),
+                offset: Some(1),
+                limit: Some(4),
+                tail: Some(false),
+                before: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["text"], "ello");
+        assert_eq!(doc["start"], 1);
+        assert_eq!(doc["end"], 5);
+        assert_eq!(doc["total"], 11);
+        assert_eq!(doc["complete"], false);
+        crate::live_blocks::LIVE_BLOCKS.finish("run-live-range", 2, "thinking", true);
+    }
+
+    #[tokio::test]
+    async fn a_recorded_block_range_comes_from_history() {
+        let state = test_state(":memory:");
+        state
+            .history
+            .create_run("run-block-history", "t", "m", "p", &[], &[], "")
+            .await;
+        state
+            .history
+            .add_event(
+                "run-block-history",
+                1,
+                "thinking_delta",
+                1,
+                &serde_json::json!({ "text": "abcdef" }),
+            )
+            .await;
+        let response = history_block_handler(
+            State(state),
+            axum::extract::Path("run-block-history".to_string()),
+            axum::extract::Query(HistoryBlockQuery {
+                round: Some(1),
+                kind: Some("thinking".to_string()),
+                offset: Some(1),
+                limit: Some(3),
+                tail: Some(false),
+                before: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["text"], "bcd");
+        assert_eq!(doc["start"], 1);
+        assert_eq!(doc["end"], 4);
+        assert_eq!(doc["total"], 6);
+        assert!(doc["hid"].as_i64().unwrap() > 0);
     }
 
     #[tokio::test]

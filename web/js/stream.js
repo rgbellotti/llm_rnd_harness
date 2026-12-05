@@ -1,6 +1,160 @@
 // stream.js — NDJSON event handling routed to the owning session, plus the
 // generate() entry point and run timer. Needs core.js, tabs.js, rounds.js,
 // prompt.js, approval.js, storage.js (persistDebounced).
+// Live text is appended in small batches instead of re-assigning the whole
+// accumulated block to textContent for every provider delta. A long thinking
+// block used to make each token pay for the whole prefix again.
+const STREAM_PAINT_FLUSH_MS = 32;
+const STREAM_PAINT_MAX_PENDING = 65536;
+function streamPaintState(ref, kind, create) {
+    if (!ref) return null;
+    if (!ref.streamPaint) {
+        if (!create) return null;
+        ref.streamPaint = {};
+    }
+    const key = kind === 'content' ? 'content' : 'thinking';
+    if (!ref.streamPaint[key]) {
+        if (!create) return null;
+        ref.streamPaint[key] = { pending: '', carry: '', cancel: null, node: null };
+    }
+    return ref.streamPaint[key];
+}
+// A comment tag can be split across two provider deltas. Hold back only a
+// suffix that could still become that tag, then mask it when the rest arrives.
+function streamPaintTagSuffix(s, text) {
+    if (!text || typeof validCommentTag !== 'function' || typeof commentTagOf !== 'function') return 0;
+    const tag = validCommentTag(commentTagOf(s));
+    if (!tag) return 0;
+    const targets = ['<' + tag + '>', '</' + tag + '>'];
+    const longest = Math.max(targets[0].length, targets[1].length);
+    const max = Math.min(text.length, longest - 1);
+    for (let len = max; len > 0; len--) {
+        const suffix = text.slice(text.length - len);
+        for (let i = 0; i < targets.length; i++) {
+            if (targets[i].startsWith(suffix)) return len;
+        }
+    }
+    return 0;
+}
+function appendStreamPaintText(el, state, text) {
+    if (!el || !text) return;
+    // Real text nodes know their parent. The small DOMs used by the unit
+    // tests do not, so keep an explicit owner marker as well.
+    const hasParent = state.node && typeof state.node.parentNode !== 'undefined';
+    const attached = state.node && (hasParent
+        ? state.node.parentNode === el
+        : state.node._streamPaintOwner === el);
+    if (!attached) {
+        if (el.firstChild && el.firstChild.nodeType === 3) state.node = el.firstChild;
+        else if (typeof document !== 'undefined' && typeof document.createTextNode === 'function') {
+            state.node = document.createTextNode(text);
+            state.node._streamPaintOwner = el;
+            el.appendChild(state.node);
+            return;
+        } else {
+            el.textContent = (el.textContent || '') + text;
+            return;
+        }
+        state.node._streamPaintOwner = el;
+        if (typeof state.node.parentNode !== 'undefined' && state.node.parentNode !== el) {
+            el.appendChild(state.node);
+        }
+    }
+    if (typeof state.node.appendData === 'function') state.node.appendData(text);
+    else state.node.textContent = (state.node.textContent || '') + text;
+}
+function flushStreamPaint(s, n, kind, final) {
+    if (!s || !s.nodes || !s.nodes.rounds) return;
+    const ref = s.nodes.rounds.get(n);
+    const state = streamPaintState(ref, kind, false);
+    if (!state) return;
+    if (state.cancel) {
+        try { state.cancel(); } catch (e) {}
+        state.cancel = null;
+    }
+    let raw = state.carry + state.pending;
+    state.pending = '';
+    state.carry = '';
+    if (!raw) return;
+    let out;
+    if (final) {
+        out = typeof displaySessionText === 'function' ? displaySessionText(s, raw) : raw;
+    } else {
+        const hold = streamPaintTagSuffix(s, raw);
+        const safe = hold ? raw.slice(0, raw.length - hold) : raw;
+        state.carry = hold ? raw.slice(raw.length - hold) : '';
+        out = typeof displaySessionText === 'function' ? displaySessionText(s, safe) : safe;
+    }
+    appendStreamPaintText(kind === 'content' ? ref.contentEl : ref.thinkingBody, state, out);
+    if (typeof trimStreamBlockDom === 'function') trimStreamBlockDom(s, n, kind);
+}
+function scheduleStreamPaint(s, n, kind, text) {
+    if (!s || !s.nodes || !s.nodes.rounds) return;
+    const ref = s.nodes.rounds.get(n);
+    const state = streamPaintState(ref, kind, true);
+    if (!state) return;
+    state.pending += text == null ? '' : String(text);
+    // A background tab can throttle timers. Do not let the duplicate pending
+    // buffer grow without bound while the DOM waits to catch up.
+    if (state.pending.length >= STREAM_PAINT_MAX_PENDING) {
+        flushStreamPaint(s, n, kind, false);
+        return;
+    }
+    if (state.cancel) return;
+    let timer = null;
+    let liveTimer = true;
+    state.cancel = () => {
+        liveTimer = false;
+        if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+    };
+    const run = () => {
+        if (!liveTimer) return;
+        state.cancel = null;
+        flushStreamPaint(s, n, kind, false);
+    };
+    if (typeof setTimeout === 'function') timer = setTimeout(run, STREAM_PAINT_FLUSH_MS);
+    else {
+        state.cancel = null;
+        run();
+    }
+}
+function flushRoundStreamPaints(sid, n, final) {
+    if (typeof getSession !== 'function') return;
+    const s = getSession(sid);
+    if (!s) return;
+    flushStreamPaint(s, n, 'thinking', final);
+    flushStreamPaint(s, n, 'content', final);
+}
+function flushSessionStreamPaints(s, final) {
+    if (!s || !s.nodes || !s.nodes.rounds) return;
+    const nums = [];
+    for (const n of s.nodes.rounds.keys()) nums.push(n);
+    for (const n of nums) {
+        flushStreamPaint(s, n, 'thinking', final);
+        flushStreamPaint(s, n, 'content', final);
+    }
+}
+function scheduleLiveScroll(s) {
+    if (!s) return;
+    if (s.liveScrollCancel) return;
+    let timer = null;
+    let liveTimer = true;
+    s.liveScrollCancel = () => {
+        liveTimer = false;
+        if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+    };
+    const run = () => {
+        if (!liveTimer) return;
+        s.liveScrollCancel = null;
+        if (typeof maybeScroll === 'function') maybeScroll();
+        if (typeof maintainScrollTail === 'function') maintainScrollTail(s);
+    };
+    if (typeof setTimeout === 'function') timer = setTimeout(run, STREAM_PAINT_FLUSH_MS);
+    else {
+        s.liveScrollCancel = null;
+        run();
+    }
+}
         function formatUsd(value) {
             if (typeof value !== 'number' || !(value > 0)) return '';
             const digits = value >= 0.01 ? 4 : 6;
@@ -90,6 +244,9 @@
                 const data = roundData(s, round);
                 if (kind === 'thinking') { data.thinkingHid = hid; refreshThinkingHid(s, round); }
                 else { data.contentHid = hid; refreshContentHid(s, round); }
+                // The server records the completed block before sending its
+                // HID, so this is a safe point to flush the tail exactly.
+                flushStreamPaint(s, round, kind, true);
                 return;
             }
             const data = s.data && s.data.rounds && s.data.rounds[round];
@@ -144,41 +301,60 @@
     } else if (ev.type === 'thinking_delta') {
         const r = ensureRound(s, ev.round);
         const data = roundData(s, ev.round);
-        data.thinking += ev.text;
+        if (live && typeof appendLiveBlockText === 'function') appendLiveBlockText(s, ev.round, 'thinking', ev.text);
+        else data.thinking += ev.text;
         if (ev.hid) { data.thinkingHid = Number(ev.hid); refreshThinkingHid(s, ev.round); }
-        paintPlain(r.thinkingBody, displaySessionText(s, data.thinking));
-        r.det.open = true;
+        if (live) {
+            scheduleStreamPaint(s, ev.round, 'thinking', ev.text);
+            if (!r.det.open) r.det.open = true;
+        } else {
+            if (typeof applyBlockWindowMetadata === 'function') applyBlockWindowMetadata(s, ev.round, 'thinking', ev);
+            paintPlain(r.thinkingBody, displaySessionText(s, data.thinking));
+            r.det.open = true;
+        }
         if (live) setActivityIcon('think');
     } else if (ev.type === 'content_delta') {
         const r = ensureRound(s, ev.round);
         const data = roundData(s, ev.round);
-        data.content += ev.text;
+        if (live && typeof appendLiveBlockText === 'function') appendLiveBlockText(s, ev.round, 'content', ev.text);
+        else data.content += ev.text;
         if (ev.hid) { data.contentHid = Number(ev.hid); refreshContentHid(s, ev.round); }
-        paintPlain(r.contentEl, displaySessionText(s, data.content));
+        if (live) scheduleStreamPaint(s, ev.round, 'content', ev.text);
+        else {
+            if (typeof applyBlockWindowMetadata === 'function') applyBlockWindowMetadata(s, ev.round, 'content', ev);
+            paintPlain(r.contentEl, displaySessionText(s, data.content));
+        }
         if (live) setActivityIcon('think');
     } else if (ev.type === 'tool_call') {
         const r = ensureRound(s, ev.round);
         const d = document.createElement('div');
-        d.className = 'tool';
         const callHid = eventHid(s, ev, 'tool_call');
-        const rawCallText = (typeof formatToolCallText === 'function')
-            ? formatToolCallText(ev.name, ev.arguments)
-            : ('▶ TOOL CALL → ' + ev.name);
-        const shownCall = typeof withHid === 'function' ? withHid(rawCallText, callHid) : rawCallText;
-        const rawPretty = (typeof formatToolCallText === 'function')
-            ? formatToolCallText(ev.name, ev.arguments, true) : shownCall;
-        if (typeof paintShellView === 'function' && ev.arguments && typeof ev.arguments.command === 'string') {
-            // A shell call gets the pretty/raw dual view: the readable
-            // command by default, the byte-identical raw one click away.
-            // The raw block is the copy/curate source (rawBodyText strips
-            // the pretty block and the toggle).
-            paintShellView(d, shownCall, typeof withHid === 'function' ? withHid(rawPretty, callHid) : rawPretty);
-        } else {
-            paintShown(d, shownCall);
-        }
-        r.body.appendChild(d);
         const callData = roundData(s, ev.round);
         const callItem = { kind: 'call', name: ev.name, arguments: ev.arguments, hid: callHid || undefined };
+        if (live && typeof applyToolItemPartial === 'function') {
+            let argsText = '';
+            try { argsText = JSON.stringify(ev.arguments || {}); } catch (e) { argsText = String(ev.arguments || ''); }
+            applyToolItemPartial(s, callItem, 'call', argsText, callHid);
+        } else if (!live && typeof applyToolSummaryPartial === 'function') {
+            applyToolSummaryPartial(s, callItem, 'call', ev);
+        }
+        if (typeof paintToolItem === 'function') {
+            paintToolItem(d, callItem, s, text => displaySessionText(s, text), { round: ev.round });
+        } else {
+            d.className = 'tool';
+            const rawCallText = (typeof formatToolCallText === 'function')
+                ? formatToolCallText(ev.name, ev.arguments)
+                : ('▶ TOOL CALL → ' + ev.name);
+            const shownCall = typeof withHid === 'function' ? withHid(rawCallText, callHid) : rawCallText;
+            const rawPretty = (typeof formatToolCallText === 'function')
+                ? formatToolCallText(ev.name, ev.arguments, true) : shownCall;
+            if (typeof paintShellView === 'function' && ev.arguments && typeof ev.arguments.command === 'string') {
+                paintShellView(d, shownCall, typeof withHid === 'function' ? withHid(rawPretty, callHid) : rawPretty);
+            } else {
+                paintShown(d, shownCall);
+            }
+        }
+        r.body.appendChild(d);
         callData.toolCalls.push(callItem);
         rememberEvidence(callData, callItem);
         if (typeof rememberToolDom === 'function') rememberToolDom(callItem, { node: d });
@@ -191,19 +367,28 @@
     } else if (ev.type === 'tool_preview') {
         const r = ensureRound(s, ev.round);
         const d = document.createElement('div');
-        d.className = 'tool tool-preview';
         const data = roundData(s, ev.round);
         if (!data.toolPreviews) data.toolPreviews = [];
         const previewHid = eventHid(s, ev, 'tool_preview');
         const previewItem = { kind: 'preview', name: ev.name, output: ev.output, duration_ms: ev.duration_ms, exit_code: ev.exit_code, provisional: !!ev.provisional, hid: previewHid || undefined };
+        if (live && typeof applyToolItemPartial === 'function') {
+            applyToolItemPartial(s, previewItem, 'preview', ev.output, previewHid);
+        } else if (!live && typeof applyToolSummaryPartial === 'function') {
+            applyToolSummaryPartial(s, previewItem, 'preview', ev);
+        }
+        const previewHead = (typeof withHid === 'function' ? withHid : (t) => t)('▶ ' + originalPreviewLabel(ev.name) + ' (before review, ' + ev.duration_ms + ' ms)', previewHid);
+        if (typeof paintToolItem === 'function') {
+            paintToolItem(d, previewItem, s, text => displaySessionText(s, text), { round: ev.round });
+        } else {
+            d.className = 'tool tool-preview';
+            if (ev.name === 'web_fetch' && typeof renderWebFetchPreview === 'function') {
+                renderWebFetchPreview(d, text => displaySessionText(s, text), previewItem, previewHead);
+            } else {
+                paintShown(d, previewHead + '\n' + displaySessionText(s, ev.output));
+            }
+        }
         data.toolPreviews.push(previewItem);
         rememberEvidence(data, previewItem);
-        const previewHead = (typeof withHid === 'function' ? withHid : (t) => t)('▶ ' + originalPreviewLabel(ev.name) + ' (before review, ' + ev.duration_ms + ' ms)', previewHid);
-        if (ev.name === 'web_fetch' && typeof renderWebFetchPreview === 'function') {
-            renderWebFetchPreview(d, text => displaySessionText(s, text), previewItem, previewHead);
-        } else {
-            paintShown(d, previewHead + '\n' + displaySessionText(s, ev.output));
-        }
         r.body.appendChild(d);
         if (typeof rememberToolDom === 'function') rememberToolDom(previewItem, { node: d, note: appendExitCodeNote(r.body, ev, live) });
         else appendExitCodeNote(r.body, ev, live);
@@ -251,6 +436,11 @@
         const resultHid = eventHid(s, ev, 'tool_result');
         const resultHead = (typeof withHid === 'function' ? withHid : (t) => t)('▶ TOOL RESULT (' + ev.duration_ms + ' ms)', resultHid);
         const resultItem = { kind: 'result', name: ev.name, output: ev.output, duration_ms: ev.duration_ms, hid: resultHid || undefined };
+        if (live && typeof applyToolItemPartial === 'function') {
+            applyToolItemPartial(s, resultItem, 'result', ev.output, resultHid);
+        } else if (!live && typeof applyToolSummaryPartial === 'function') {
+            applyToolSummaryPartial(s, resultItem, 'result', ev);
+        }
         const show = text => displaySessionText(s, text);
         let exitCode = ev.exit_code;
         let plan = null;
@@ -265,7 +455,9 @@
                 if ((exitCode == null || exitCode === '') && plan.preview.exit_code != null) exitCode = plan.preview.exit_code;
             }
         }
-        if (plan && plan.suppress && ev.name === 'web_fetch' && plan.preview && typeof renderWebFetchPreview === 'function') {
+        if (typeof paintToolItem === 'function' && typeof toolItemIsPartial === 'function' && toolItemIsPartial(resultItem)) {
+            paintToolItem(d, resultItem, s, show, { round: ev.round });
+        } else if (plan && plan.suppress && ev.name === 'web_fetch' && plan.preview && typeof renderWebFetchPreview === 'function') {
             d.className = 'tool tool-result';
             renderWebFetchPreview(d, show, { name: ev.name, output: plan.preview.output, duration_ms: ev.duration_ms }, resultHead);
         } else if (plan && plan.edited && typeof renderLineDiff === 'function') {
@@ -288,7 +480,7 @@
         }
         r.body.appendChild(d);
         appendExitCodeNote(r.body, { exit_code: exitCode }, live);
-        resultData.toolResults.push({ name: ev.name, output: ev.output, duration_ms: ev.duration_ms, hid: resultHid || undefined });
+        resultData.toolResults.push(resultItem);
         rememberEvidence(resultData, resultItem);
         // Tool finished; the model is consuming the result again.
         if (live) setActivityIcon('think');
@@ -297,7 +489,7 @@
         if (ev.output && ev.output.length > 500000) {
             const w = document.createElement('div');
             w.className = 'metrics';
-            w.textContent = 'note: large tool output (' + ev.output.length + ' chars) kept in this tab and in history. Export HTML if browser storage cannot hold it.';
+            w.textContent = 'note: large tool output (' + ev.output.length + ' chars) kept in history; this tab shows a tail. Load full to view it here.';
             r.body.appendChild(w);
         }
     } else if (ev.type === 'metrics') {
@@ -361,6 +553,10 @@
             if (data && !String(data.content || '').trim()) data.content = message;
         }
     } else if (ev.type === 'done') {
+        // Flush the tail before finalizing: the last round is not condensed
+        // by the loop below, and a pending timer must not paint into a
+        // finished/split view later.
+        flushSessionStreamPaints(s, true);
         // Condense every round except the last: the final answer
         // response always stays fully displayed.
         for (let n = 1; n < ev.rounds; n++) finalizeRound(sid, n);
@@ -371,8 +567,7 @@
     }
     if (live) {
         persistDebounced();
-        maybeScroll();
-        if (typeof maintainScrollTail === 'function') maintainScrollTail(s);
+        scheduleLiveScroll(s);
     }
 }
 function rememberEvidence(data, item) {
@@ -698,10 +893,14 @@ async function generate() {
             if (done) break;
             buf += dec.decode(value, { stream: true });
             if (buf.length > 1000000 && s.id === activeSid) setStatus('Streaming large tool output without truncation (' + buf.length + ' chars buffered)…');
+            // Scan with an offset and slice once per network chunk. The old
+            // loop re-sliced the remaining buffer for every line, which is
+            // quadratic when a chunk carries many events.
+            let start = 0;
             let idx;
-            while ((idx = buf.indexOf('\n')) >= 0) {
-                const line = buf.slice(0, idx).trim();
-                buf = buf.slice(idx + 1);
+            while ((idx = buf.indexOf('\n', start)) >= 0) {
+                const line = buf.slice(start, idx).trim();
+                start = idx + 1;
                 if (!line) continue;
                 try { handleEvent(s.id, JSON.parse(line)); }
                 catch (e) {
@@ -711,6 +910,7 @@ async function generate() {
                     s.nodes.container.appendChild(d);
                 }
             }
+            if (start > 0) buf = buf.slice(start);
         }
         if (buf.trim()) { try { handleEvent(s.id, JSON.parse(buf.trim())); } catch (e) {} }
         if (s.status === 'running') finishSession(s, s.runError ? 'error' : 'done', null);
