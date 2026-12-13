@@ -353,9 +353,10 @@ async fn async_main() {
         }
     }
     // The tool policy loads from the persisted file (when present) so the
-    // last user selection survives restarts. `project_mem` is always off
-    // until turned on this launch.
-    let (enabled_tools, approve_calls, approve_outputs) = tools::startup_tool_policy().await;
+    // last user selection survives restarts, including project_mem when a
+    // project is selected.
+    let (enabled_tools, approve_calls, approve_outputs) =
+        tools::startup_tool_policy(memory.selected().await.is_some()).await;
     if let Some(path) = tools::tool_policy_path() {
         println!("tools: tool policy persists to {}", path.display());
     }

@@ -9,9 +9,8 @@ function applyMemoryPayload(body) {
     cachedConfig.memory_error = body.error || null;
     cachedConfig.memory_project = body.selected || null;
     cachedConfig.memory_projects = body.projects || [];
-    if (body.selected && !(cachedConfig.enabled_tools || []).includes('project_mem')) {
-        // Selection does not enable the tool. The checkbox stays the gate.
-    }
+    // Clearing the project also clears the tool for this launch; the
+    // server persists that state alongside the other tool choices.
     if (!body.selected && cachedConfig.enabled_tools) {
         cachedConfig.enabled_tools = cachedConfig.enabled_tools.filter(name => name !== 'project_mem');
         if (cachedConfig.approve_calls) {
@@ -53,7 +52,7 @@ function memoryProjectControl(busy) {
     menu.disabled = !!busy;
     menu.title = busy
         ? 'A run is in flight — change the project after it finishes'
-        : 'Project whose memory the next run can use. project_mem stays off until its checkbox is on.';
+        : 'Project whose memory the next run can use. project_mem needs this selection; its checkbox and Allow all choices persist.';
     const none = document.createElement('option');
     none.value = '';
     none.textContent = '(none)';

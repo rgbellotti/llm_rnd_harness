@@ -74,8 +74,10 @@ pub(crate) async fn all_tools() -> Vec<ToolInfo> {
     tools
 }
 
-/// The default enable set: everything currently registered except
-/// `project_mem`, which stays off until this launch's checkbox is turned on.
+/// The default enable set for a launch with no saved policy: everything
+/// currently registered except `project_mem`. That tool needs a selected
+/// project and an explicit opt-in; once chosen, its enabled/Allow-all
+/// preference is saved like any other tool.
 pub(crate) async fn default_enabled() -> std::collections::HashSet<String> {
     all_tools()
         .await
@@ -233,8 +235,8 @@ pub(crate) async fn set_tool_policy(
     write_name_set(&state.approve_calls, calls.clone())?;
     write_name_set(&state.approve_outputs, outputs.clone())?;
     // Persist the user's selection so the next launch loads it. The
-    // always-manual tools stay in the file as written; the startup load
-    // forces them off again.
+    // always-manual tools stay in the file as written; the loader still
+    // refuses to give them approval-skipping flags.
     if let Some(path) = state.tool_policy_path.clone() {
         let persisted = PersistedToolPolicy {
             enabled_tools: ordered(&known, &enabled),
@@ -265,9 +267,10 @@ pub(crate) async fn set_enabled_tools(
 // --- Persisted tool policy -------------------------------------------------
 // The tool policy survives restarts in one small JSON file beside the
 // harness-keys file, so the browser is not the keeper of tool state.
-// `project_mem` is always forced off at load: it stays manual each launch.
-// Unknown names (a custom tool that was not registered this launch) are
-// dropped, and the approval sets keep only enabled tools.
+// `project_mem` is saved like any other enabled tool; it only refuses to
+// start without a selected project. Unknown names (a custom tool that was
+// not registered this launch) are dropped, and the approval sets keep only
+// enabled tools.
 
 /// The JSON the policy file stores. Missing fields load as empty lists,
 /// which the loader then falls back per-field.
@@ -329,10 +332,9 @@ fn save_tool_policy_file(path: &std::path::Path, policy: &PersistedToolPolicy) {
 }
 
 /// The cleaning rules `set_tool_policy` applies, without a state: drop
-/// unknown names, force the always-manual tool off, and keep the
-/// approval sets only for enabled tools other than the always-manual
-/// two (`ask_user`, `view_img`); `approve_outputs` additionally not in
-/// `approve_calls`.
+/// unknown names and keep the approval sets only for enabled tools other
+/// than the always-manual two (`ask_user`, `view_img`); `approve_outputs`
+/// additionally not in `approve_calls`.
 fn clean_loaded_policy(
     known: &[String],
     enabled: &mut std::collections::HashSet<String>,
@@ -345,7 +347,6 @@ fn clean_loaded_policy(
     keep_known(enabled);
     keep_known(calls);
     keep_known(outputs);
-    enabled.remove(project_mem::TOOL_NAME);
     let manual = |name: &str| name == ask_user::TOOL_NAME || name == view_img::TOOL_NAME;
     calls.retain(|name| enabled.contains(name) && !manual(name));
     outputs.retain(|name| {
@@ -354,9 +355,12 @@ fn clean_loaded_policy(
 }
 
 /// The tool policy a fresh launch starts with: the persisted file when it
-/// exists, else everything registered except `project_mem`, which is
-/// always off until turned on this launch.
-pub(crate) async fn startup_tool_policy() -> (
+/// exists, else everything registered except `project_mem`. A persisted
+/// `project_mem` choice survives restarts, but the runtime set cannot
+/// enable it without a selected project; the file itself is left alone.
+pub(crate) async fn startup_tool_policy(
+    project_selected: bool,
+) -> (
     std::collections::HashSet<String>,
     std::collections::HashSet<String>,
     std::collections::HashSet<String>,
@@ -372,6 +376,11 @@ pub(crate) async fn startup_tool_policy() -> (
         calls = policy.approve_calls.into_iter().collect();
         outputs = policy.approve_outputs.into_iter().collect();
         clean_loaded_policy(&known, &mut enabled, &mut calls, &mut outputs);
+    }
+    if !project_selected {
+        enabled.remove(project_mem::TOOL_NAME);
+        calls.remove(project_mem::TOOL_NAME);
+        outputs.remove(project_mem::TOOL_NAME);
     }
     (enabled, calls, outputs)
 }
@@ -635,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_loaded_policy_forces_the_manual_tool_off_and_keeps_known_ones() {
+    fn clean_loaded_policy_keeps_project_mem_and_the_manual_tool_rules() {
         let known = vec![
             "run_cmd".to_string(),
             "run_sudo_cmd_relay".to_string(),
@@ -655,9 +664,13 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let mut calls = ["run_cmd".to_string(), "ask_user".to_string()]
-            .into_iter()
-            .collect();
+        let mut calls = [
+            "run_cmd".to_string(),
+            "ask_user".to_string(),
+            "project_mem".to_string(),
+        ]
+        .into_iter()
+        .collect();
         let mut outputs = [
             "run_cmd".to_string(),
             "read_pdf".to_string(),
@@ -674,9 +687,10 @@ mod tests {
         // The deprecated password tool is dropped as unknown, like a custom
         // tool that was not registered this launch.
         assert!(!enabled.contains("run_sudo_cmd"));
-        assert!(!enabled.contains("project_mem"));
+        assert!(enabled.contains("project_mem"));
         assert!(!enabled.contains("vanished_tool"));
         assert!(calls.contains("run_cmd"));
+        assert!(calls.contains("project_mem"));
         assert!(!calls.contains("ask_user"));
         assert!(outputs.contains("read_pdf"));
         // view_img is always manual: a stale flag from an older policy
@@ -724,7 +738,7 @@ mod tests {
         assert_eq!(loaded.approve_calls, vec!["run_cmd".to_string()]);
         assert!(loaded.approve_outputs.is_empty());
         // A normal tool can be turned on this launch and the file records
-        // it; only `project_mem` is forced off again at the next load.
+        // it across a restart.
         super::set_tool_policy(
             &state,
             &[

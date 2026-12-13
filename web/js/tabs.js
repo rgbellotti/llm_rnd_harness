@@ -499,7 +499,7 @@ function renderConfig() {
     // the prompt those facts describe, then the appearance controls.
     const paneTitle = document.createElement('h2');
     paneTitle.className = 'pane-title';
-    paneTitle.textContent = 'Tools';
+    paneTitle.textContent = 'Config';
     cv.appendChild(paneTitle);
 
     const head = document.createElement('div');
@@ -1268,12 +1268,12 @@ function renderDocs() {
     docsSection(view, 'Project memory', [
         'The `memory` tab creates a project: a name and a goal. Notes are stored in one encrypted table beside history, using the same passphrase. There is no finished state.',
         'Hot memory is inserted once at the start of a run, next to the system prompt, and is not rewritten during that run. Edits made with `project_mem` stay in that run as tool results. The next session inserts the updated hot block. Warm thoughts and cold notes are recalled with the tool, not loaded up front.',
-        '`project_mem` is off until a project is selected and the checkbox is turned on. Turning it on starts at `Allow all`. History keeps every memory read and write. Continue and Compact leave those actions out. The provider copy does too. HID recall stays a person action.',
+        '`project_mem` needs a selected project. Its checkbox and `Allow all` choices persist between launches like the other tools. Turning it on starts at `Allow all`. History keeps every memory read and write. Continue and Compact leave those actions out. The provider copy does too. HID recall stays a person action.',
     ]);
     docsSection(view, 'Work directory', [
-        'The `work` pane prints the selected workspace directory: the root\'s own files first, then the subdirectories fanned out beneath them, nine path levels deep, dot entries and the rest of a large tree capped for readability. Right-click collapse/expand follows those nine levels. Config saves that directory in the harness; Harness root sets it back to the launch directory.',
+        'The `work` pane prints the selected workspace directory. New listings start with every directory condensed; right-click expands or condenses one. Nine path levels, dot entries, and the rest of a large tree are capped for readability. The workspace field at the top saves the same directory as Config; Harness root sets it back to the launch directory.',
         'Click a name to copy its full path on disk, so a prompt can name the file or directory exactly. A directory keeps its trailing slash. Tools still accept a workspace-relative path.',
-        'Right-click a subdirectory to collapse or expand it (the hover note names its state), and the order pill flips whether files or directories list first at every level, remembered per browser.',
+        'Right-click a subdirectory to expand or condense it (the hover note names its state), and the order pill flips whether files or directories list first at every level, remembered per browser.',
         'Opening the pane re-reads the directory when the listing is stale, `refresh` re-reads it now, and starting a run closes the pane back to the session column.',
     ]);
     docsSection(view, 'Tools', [

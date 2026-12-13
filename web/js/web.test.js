@@ -787,6 +787,44 @@ const showWeb = id => sandbox.showApprovalModal({
     assert.equal(findId(toolsView, 'toolsRegistered').style.display, '');
     assert.equal(findId(toolsView, 'toolTestView').style.display, 'none');
 
+    // project_mem remembers its checkbox and starts at Allow all when it is
+    // turned on. The server stores the same enabled/call sets as any tool.
+    evaluate('cachedConfig = ' + JSON.stringify({
+        model: 'local-test', model_cloud: false, max_tool_rounds: null,
+        workspace_dir: '/tmp', custom_files: [], system_prompt: 'prompt',
+        memory_project: 'project-a', memory_projects: [{ name: 'project-a' }],
+        enabled_tools: ['project_mem'], approve_calls: ['project_mem'],
+        approve_outputs: [], review_run_cmd: false,
+        tools: [{ function: { name: 'project_mem' } }], tool_meta: []
+    }) + '; renderConfig()');
+    const memBox = findId(document.getElementById('configView'), 'toolchk-project_mem');
+    assert.ok(memBox, 'project_mem has a checkbox');
+    assert.equal(memBox.checked, true);
+    assert.equal(memBox.disabled, false, 'a selected project unlocks project_mem');
+    const memCalls = findId(document.getElementById('configView'), 'callchk-project_mem');
+    const memOutputs = findId(document.getElementById('configView'), 'outchk-project_mem');
+    assert.equal(memCalls.value, 'allow');
+    assert.equal(memOutputs.value, 'allow');
+    assert.equal(memOutputs.disabled, true, 'Allow all for calls also skips output review');
+    const memPosts = [];
+    sandbox.fetch = async (url, options) => {
+        const sent = JSON.parse(options.body);
+        memPosts.push(sent);
+        assert.equal(url, '/tools');
+        return { ok: true, json: async () => ({
+            enabled_tools: sent.enabled,
+            approve_calls: sent.approve_calls,
+            approve_outputs: sent.approve_outputs
+        }) };
+    };
+    await evaluate('toggleTool("project_mem", false)');
+    assert.deepEqual(memPosts[0].enabled, []);
+    assert.deepEqual(memPosts[0].approve_calls, []);
+    await evaluate('toggleTool("project_mem", true)');
+    assert.deepEqual(memPosts[1].enabled, ['project_mem']);
+    assert.deepEqual(memPosts[1].approve_calls, ['project_mem'], 're-enabling defaults to Allow all');
+    assert.deepEqual(memPosts[1].approve_outputs, []);
+
     const page = fs.readFileSync(__dirname + '/../index.html', 'utf8');
     assert.match(page, /id="creditsBtn"/);
     assert.match(page, /id="creditsView"/);

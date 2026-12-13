@@ -1000,10 +1000,12 @@ tools are captured together at run start. The tool selection (including the
 Allow all / approve menus) persists in
 `$XDG_CONFIG_HOME/harness-tools.json` (or `~/.config/harness-tools.json`)
 and is loaded at startup, so a tool you turned off stays off across
-restarts until you turn it back on. `project_mem` is the exception: it is
-always off at launch and must be enabled each time. A name in the file that
-is not registered this launch (a custom tool run without its `--tools` file)
-is dropped, and an unreadable file falls back to the all-on default.
+restarts until you turn it back on. `project_mem` follows the same policy
+once a project is selected; enabling it starts at Allow all, and that
+choice survives restarts too. A name in the file that is not registered this
+launch (a custom tool run without its `--tools` file) is dropped, and an
+unreadable file falls back to the default (everything except
+`project_mem`, which needs an explicit project-backed opt-in).
 
 ## Exports
 

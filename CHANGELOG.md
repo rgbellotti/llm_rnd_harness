@@ -8,6 +8,11 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ### Changed
 
+- `project_mem` now keeps its checkbox preference in the same persisted
+  tool policy as the other tools. Enabling it defaults Tool Calls and Tool
+  Outputs to `Allow all`, and that choice survives restarts while a project
+  is selected.
+
 - The config page now leads with the tool switches, Vim keys, and prompt
   autosave. Session information follows, then the system prompt and its
   workspace option, with the color editor last. The read-only comment-tag
