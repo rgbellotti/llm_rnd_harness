@@ -46,5 +46,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     // Console routes a conversation consistently and reuses its prompt
     // cache. The shared client adds `ses_` to the harness run id.
     cache_conversation_header: Some("x-opencode-session"),
-    request_headers: &[("User-Agent", "llm-rnd-harness/0.1.1")],
+    request_headers: &[
+        ("User-Agent", concat!("llm_rnd_harness/", env!("CARGO_PKG_VERSION"))),
+    ],
 };

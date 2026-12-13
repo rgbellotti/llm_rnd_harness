@@ -984,9 +984,12 @@ mod tests {
             Some("run-7-123".to_string())
         );
         assert_eq!(conversation_header_value(&opencode::SPEC, "  "), None);
+        let headers = opencode::SPEC.request_headers;
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "User-Agent");
         assert_eq!(
-            opencode::SPEC.request_headers,
-            [("User-Agent", "llm-rnd-harness/0.1.1")]
+            headers[0].1,
+            concat!("llm_rnd_harness/", env!("CARGO_PKG_VERSION"))
         );
     }
 

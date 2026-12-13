@@ -6,6 +6,60 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ## [Unreleased]
 
+## [0.1.2] — 2026-12-13
+
+### Added
+
+- Provider streaming now has explicit budgets: 8 MiB per SSE/NDJSON line,
+  64 MiB per response, per-round and per-run content/thinking limits, and
+  bounded tool-call counts and payloads. Ollama also gets connect and
+  request timeouts. Exceeding a budget ends the run with a terminal error
+  while preserving the text already streamed.
+
+- `/generate` has its own 32 MiB request-body cap, so a curated multi-session
+  prompt is not rejected by Axum's smaller default and cannot be buffered
+  without limit.
+
+### Changed
+
+- The page now serves the UI assets compiled into the binary by default.
+  Debug builds can opt into workspace-backed assets with
+  `HARNESS_DEV_ASSETS=1`; the previous silent disk-read behavior is gone.
+
+- The history boot note and session list use the bounded `/history/page`
+  API. The explicit legacy `/history` endpoint and full-record
+  `GET /history/{id}` remain available.
+
+- Stream provenance matching moved out of the tool loop into
+  `src/stream/provenance.rs`, with its tests moved alongside it.
+
+- The OpenCode User-Agent follows `CARGO_PKG_VERSION`, so future version
+  bumps do not leave a stale header behind.
+
+### Security
+
+- Pre-approval file reads now use bounded, non-blocking regular-file access:
+  `O_NONBLOCK | O_NOFOLLOW`, `fstat`, and a read capped at the caller's
+  limit plus one byte. FIFOs, devices such as `/dev/zero`, sockets, and
+  oversized files are refused without blocking or unbounded allocation.
+  Existing symlinks are canonicalized and preserved.
+
+- `write_file` validates edit batches before touching the filesystem, writes
+  through a unique `O_EXCL` temporary file, applies the exact existing mode
+  (or `0600` for new files), and renames atomically. Large edit arrays,
+  total edit bytes, intermediate content, and image decode dimensions are
+  bounded. The work runs on the blocking pool.
+
+### Fixed
+
+- Markdown math-delimiter handling is linear for repeated unclosed `\(` and
+  display delimiters. Rendering also has source, line-count, and table
+  expansion budgets, so a large response cannot multiply into an
+  unbounded HTML tree or stall an async worker.
+
+- Invalid UTF-8 in provider streams is drained in one pass rather than
+  repeatedly shifting the receive buffer.
+
 ## [0.1.1] — 2026-12-05
 
 ### Added

@@ -128,6 +128,11 @@ Change: the next feature that touches the loop should move one concern
 out (sudo dialog, or the provider send body), with the existing tests
 moved with it. Do not split the file as a drive-by.
 
+Status: the provenance concern is now in `src/stream/provenance.rs` with
+its tests. The loop, approval waits, and provider send path remain in
+`stream.rs`; further extraction should happen only with a feature that
+touches that concern.
+
 ### P2 — Wrapped-prompt measurement, only if still slow
 
 After this pass, a wrapped prompt pays one mirror layout per edit, then
@@ -138,6 +143,11 @@ a canvas.
 
 CodeMirror 6 is the alternative if that cache is still not enough. Do
 not write a WASM text box.
+
+Status: no new real-browser measurement has shown the wrapped path is
+still slow, so no cache was added speculatively. Keep this as a
+measurement gate: one mirror layout per edit, then a `Range` query per
+distinct caret position.
 
 ### P3 — Leave these as they are
 
