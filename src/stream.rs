@@ -2547,7 +2547,9 @@ pub(crate) async fn run_tool_loop(
             } else if name == crate::tools::ask_user::TOOL_NAME {
                 crate::tools::ask_user::UserInteraction::parse(&args).map(|r| (Some(r), None))
             } else if name == crate::tools::write_file::TOOL_NAME {
-                match crate::tools::write_file::WriteFileRequest::parse(&args) {
+                match crate::tools::write_file::WriteFileRequest::parse_in_background(args.clone())
+                    .await
+                {
                     Ok(request) => {
                         write_request = Some(request);
                         Ok((None, None))
@@ -3075,7 +3077,7 @@ pub(crate) async fn run_tool_loop(
                             // second review.
                             match write_request.take() {
                                 Some(request) => {
-                                    let outcome = request.execute();
+                                    let outcome = request.execute_in_background().await;
                                     shell_exit = Some(if outcome.ok { 0 } else { 1 });
                                     outcome.text
                                 }

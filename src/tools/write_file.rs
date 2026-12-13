@@ -35,6 +35,11 @@ const MAX_CONTENT_BYTES: usize = 1024 * 1024;
 /// A read of an existing file accepted for preview/editing.
 const MAX_BEFORE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Edit batches are bounded before any file is read. Each pair still does a
+/// full-file match/replace, so count and total size both matter.
+const MAX_EDIT_PAIRS: usize = 64;
+const MAX_EDIT_TOTAL_BYTES: usize = 1024 * 1024;
+
 const MAX_PATH_BYTES: usize = 1024;
 
 /// One search/replace pair for `edit` mode.
@@ -52,9 +57,11 @@ pub(crate) struct WriteFileRequest {
     pub resolved: PathBuf,
     /// `write` or `edit`.
     pub mode: &'static str,
-    /// The file's text as it stands now. `None` when it does not exist
-    /// (or is not text, in `write` mode).
+    /// The file's text as it stands now. `None` when it does not exist.
     pub before: Option<String>,
+    /// Permission bits captured with `before`, so a write preserves the
+    /// existing file's mode instead of replacing it with the temp file's.
+    pub before_mode: Option<u32>,
     /// The complete file text after this call.
     pub after: String,
     /// `edit` mode only: the number of pairs applied.
@@ -66,7 +73,21 @@ pub(crate) struct WriteOutcome {
     pub ok: bool,
 }
 
+#[derive(Debug)]
+struct ExistingFile {
+    text: String,
+    mode: u32,
+}
+
 impl WriteFileRequest {
+    /// Production entry point: the bounded file read and edit matching run
+    /// on the blocking pool, not on an async runtime worker.
+    pub(crate) async fn parse_in_background(args: Value) -> Result<Self, String> {
+        tokio::task::spawn_blocking(move || Self::parse(&args))
+            .await
+            .map_err(|error| format!("write_file parser failed: {error}"))?
+    }
+
     pub fn parse(args: &Value) -> Result<Self, String> {
         let path = args
             .get("path")
@@ -97,8 +118,6 @@ impl WriteFileRequest {
             other => return Err(format!("mode {other:?} is not \"write\" or \"edit\"")),
         };
 
-        let before = read_existing(&resolved)?;
-
         if mode == "write" {
             let content = args
                 .get("content")
@@ -110,29 +129,32 @@ impl WriteFileRequest {
                     content.len()
                 ));
             }
-            if before.is_some() && before.as_deref().is_some_and(|text| !text.is_empty()) {
-                // Replacing an existing file is the point of write mode;
-                // the diff shows what changes.
-            }
+            // An existing path is read and later written at its canonical target;
+            // a symlink in the final component is followed, not replaced.
+            let resolved = crate::tools::secure_fs::resolve_existing(&resolved)?;
+            let existing = read_existing(&resolved)?;
             return Ok(WriteFileRequest {
                 display_path: path,
                 resolved,
                 mode,
-                before,
+                before: existing.as_ref().map(|file| file.text.clone()),
+                before_mode: existing.as_ref().map(|file| file.mode),
                 after: content.to_string(),
                 replacements: 0,
             });
         }
 
-        // edit mode: apply ordered search/replace pairs to the existing
-        // text. Each search must match exactly once (the modern edit-tool
+        // edit mode: validate the batch before touching the filesystem.
+        // Each search must match exactly once (the modern edit-tool
         // convention): zero or several matches refuse the call before any
         // dialog, so the model can correct the search text.
-        let before_text = before.ok_or_else(|| {
+        let pairs = parse_pairs(args)?;
+        let resolved = crate::tools::secure_fs::resolve_existing(&resolved)?;
+        let existing = read_existing(&resolved)?;
+        let before = existing.ok_or_else(|| {
             format!("edit mode needs an existing file; {path} does not exist")
         })?;
-        let pairs = parse_pairs(args)?;
-        let mut working = before_text.clone();
+        let mut working = before.text.clone();
         for (index, pair) in pairs.iter().enumerate() {
             let matches = working.matches(&pair.search).count();
             if matches != 1 {
@@ -143,18 +165,20 @@ impl WriteFileRequest {
                 ));
             }
             working = working.replacen(&pair.search, &pair.replace, 1);
-        }
-        if working.len() > MAX_CONTENT_BYTES {
-            return Err(format!(
-                "the edited file would be {} bytes, above the {MAX_CONTENT_BYTES} byte limit",
-                working.len()
-            ));
+            if working.len() > MAX_CONTENT_BYTES {
+                return Err(format!(
+                    "edit {} would make the file {} bytes, above the {MAX_CONTENT_BYTES} byte limit",
+                    index + 1,
+                    working.len()
+                ));
+            }
         }
         Ok(WriteFileRequest {
             display_path: path,
             resolved,
             mode,
-            before: Some(before_text),
+            before: Some(before.text),
+            before_mode: Some(before.mode),
             after: working,
             replacements: pairs.len(),
         })
@@ -216,14 +240,38 @@ impl WriteFileRequest {
         }
     }
 
+    /// Production entry point: the re-check and atomic write run on the
+    /// blocking pool so a slow filesystem cannot stall an async worker.
+    pub(crate) async fn execute_in_background(self) -> WriteOutcome {
+        tokio::task::spawn_blocking(move || self.execute())
+            .await
+            .unwrap_or_else(|error| WriteOutcome {
+                ok: false,
+                text: format!("write_file execution task failed: {error}"),
+            })
+    }
+
     /// Write `after` atomically, refusing if the file changed since the
     /// preview was built. The result text is harness-generated.
     pub fn execute(&self) -> WriteOutcome {
         // The approval saw `before` -> `after`. If the file no longer
         // matches what the preview described, the approval does not cover
         // what would be written: refuse and let the human look again.
-        let current = read_existing(&self.resolved).unwrap_or(None);
-        if current != self.before {
+        let current = match read_existing(&self.resolved) {
+            Ok(current) => current,
+            Err(error) => {
+                return WriteOutcome {
+                    ok: false,
+                    text: format!(
+                        "could not verify {} after the preview: {error}. Nothing was written; review the file again.",
+                        self.display_path
+                    ),
+                };
+            }
+        };
+        if current.as_ref().map(|file| (&file.text, file.mode))
+            != self.before.as_ref().map(|text| (text, self.before_mode.unwrap_or(0)))
+        {
             return WriteOutcome {
                 ok: false,
                 text: format!(
@@ -232,6 +280,7 @@ impl WriteFileRequest {
                 ),
             };
         }
+        let mode = current.as_ref().map(|file| file.mode).unwrap_or(0o600);
         let parent = self.resolved.parent().map(Path::to_path_buf);
         if let Some(parent) = parent
             && let Err(error) = std::fs::create_dir_all(&parent)
@@ -241,7 +290,7 @@ impl WriteFileRequest {
                 text: format!("could not create {}: {error}", self.display_path),
             };
         }
-        if let Err(error) = write_atomic(&self.resolved, self.after.as_bytes()) {
+        if let Err(error) = write_atomic(&self.resolved, self.after.as_bytes(), mode) {
             return WriteOutcome {
                 ok: false,
                 text: format!("could not write {}: {error}", self.display_path),
@@ -368,24 +417,21 @@ fn resolve_path(path: &str) -> PathBuf {
     crate::config::resolve_workspace_path(path)
 }
 
-/// Read the current text of the target. `Ok(None)` when it does not
-/// exist; an error when it is unreadable, over the size bound, or not
-/// UTF-8 text.
-fn read_existing(path: &Path) -> Result<Option<String>, String> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("could not read {}: {error}", path.display())),
+/// Read the current text and permission bits of the target. `Ok(None)`
+/// when it does not exist; an error when it is a symlink, not a regular
+/// file, unreadable, over the size bound, or not UTF-8 text. The read is
+/// bounded and non-blocking (see [`crate::tools::secure_fs`]).
+fn read_existing(path: &Path) -> Result<Option<ExistingFile>, String> {
+    let file = crate::tools::secure_fs::read_regular_file(path, MAX_BEFORE_BYTES)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let Some(file) = file else {
+        return Ok(None);
     };
-    if bytes.len() > MAX_BEFORE_BYTES {
-        return Err(format!(
-            "{} is {} bytes, above the {MAX_BEFORE_BYTES} byte limit for write_file",
-            path.display(),
-            bytes.len()
-        ));
-    }
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(Some(text)),
+    match String::from_utf8(file.bytes) {
+        Ok(text) => Ok(Some(ExistingFile {
+            text,
+            mode: file.mode,
+        })),
         Err(_) => Err(format!(
             "{} is not a UTF-8 text file; write_file writes text files",
             path.display()
@@ -400,7 +446,13 @@ fn parse_pairs(args: &Value) -> Result<Vec<EditPair>, String> {
     if items.is_empty() {
         return Err("edits is empty".to_string());
     }
+    if items.len() > MAX_EDIT_PAIRS {
+        return Err(format!(
+            "at most {MAX_EDIT_PAIRS} edit pairs may be sent at once"
+        ));
+    }
     let mut pairs = Vec::with_capacity(items.len());
+    let mut total_bytes = 0usize;
     for (index, item) in items.iter().enumerate() {
         let search = item
             .get("search")
@@ -416,6 +468,14 @@ fn parse_pairs(args: &Value) -> Result<Vec<EditPair>, String> {
         if search.len() > 64 * 1024 || replace.len() > MAX_CONTENT_BYTES {
             return Err(format!("edit {} is too large", index + 1));
         }
+        total_bytes = total_bytes
+            .saturating_add(search.len())
+            .saturating_add(replace.len());
+        if total_bytes > MAX_EDIT_TOTAL_BYTES {
+            return Err(format!(
+                "edit batch is over the {MAX_EDIT_TOTAL_BYTES} byte total limit"
+            ));
+        }
         pairs.push(EditPair {
             search: search.to_string(),
             replace: replace.to_string(),
@@ -424,14 +484,74 @@ fn parse_pairs(args: &Value) -> Result<Vec<EditPair>, String> {
     Ok(pairs)
 }
 
-/// Write through a temp file in the same directory and rename over the
-/// target, so a failed write never leaves a half-written file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(".harness-write-tmp");
-    let temp = PathBuf::from(temp);
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, path)
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write through a unique `O_EXCL` temp file in the same directory and
+/// rename over the target, so a failed write never leaves a half-written
+/// file. The temp name is unpredictable enough to avoid collisions and
+/// is never opened through a symlink; the target's mode is applied to the
+/// new file before the rename.
+fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(not(unix))]
+    let _ = mode;
+    for _ in 0..1024 {
+        let mut name = std::ffi::OsString::from(".harness-write-tmp-");
+        name.push(std::process::id().to_string());
+        name.push("-");
+        name.push(
+            TEMP_COUNTER
+                .fetch_add(1, Ordering::Relaxed)
+                .to_string(),
+        );
+        let temp = parent.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = match options.open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let result = (|| -> std::io::Result<()> {
+            // open(2)'s mode is filtered through umask; restore the exact
+            // mode captured from the existing file (or 0600 for a new one).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        } else {
+            // The directory entry should be durable too. Some filesystems
+            // do not support syncing a directory; the file itself is safe.
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        return result;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary file",
+    ))
 }
 
 pub(crate) fn tool_info() -> ollama_rs::generation::tools::ToolInfo {
@@ -692,6 +812,261 @@ mod tests {
         assert!(written.contains("line 2000 changed"), "{written}");
         assert_eq!(written.lines().count(), crate::diff::MAX_DIFF_LINES + 1);
         assert!(!written.contains("lines omitted"), "the excerpt must not be what lands on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn with_timeout<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| "operation blocked".to_string())
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_does_not_block_on_a_fifo() {
+        let dir = temp_dir("fifo");
+        let target = dir.join("fifo-target");
+        make_fifo(&target);
+        let error = with_timeout(move || {
+            WriteFileRequest::parse(&serde_json::json!({
+                "path": target.to_string_lossy(),
+                "mode": "write",
+                "content": "x"
+            }))
+        })
+        .expect("write_file blocked opening a FIFO")
+        .unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_content_is_refused_before_touching_a_fifo() {
+        let dir = temp_dir("content-fifo");
+        let target = dir.join("fifo-target");
+        make_fifo(&target);
+        let content = "x".repeat(MAX_CONTENT_BYTES + 1);
+        let error = with_timeout(move || {
+            WriteFileRequest::parse(&serde_json::json!({
+                "path": target.to_string_lossy(),
+                "mode": "write",
+                "content": content
+            }))
+        })
+        .expect("content size was checked only after touching the FIFO")
+        .unwrap_err();
+        assert!(error.contains("content is"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_rejects_dev_zero_without_reading_it() {
+        let path = Path::new("/dev/zero");
+        if !path.exists() {
+            return;
+        }
+        let error = WriteFileRequest::parse(&serde_json::json!({
+            "path": path.to_string_lossy(),
+            "mode": "write",
+            "content": "x"
+        }))
+        .unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn an_oversized_existing_file_is_rejected_before_reading() {
+        let dir = temp_dir("oversized");
+        let target = dir.join("huge.bin");
+        let file = std::fs::File::create(&target).unwrap();
+        file.set_len(MAX_BEFORE_BYTES as u64 + 1).unwrap();
+        let error = WriteFileRequest::parse(&serde_json::json!({
+            "path": target.to_string_lossy(),
+            "mode": "write",
+            "content": "x"
+        }))
+        .unwrap_err();
+        assert!(error.contains("above the"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_target_is_followed_and_the_link_survives() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("target-link");
+        let real = dir.join("real.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&real, "original\n").unwrap();
+        symlink(&real, &link).unwrap();
+        let req = request(
+            link.to_str().unwrap(),
+            serde_json::json!({"mode": "write", "content": "replacement\n"}),
+        );
+        let outcome = req.execute();
+        assert!(outcome.ok, "{}", outcome.text);
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "replacement\n");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_legacy_temp_symlink_cannot_redirect_the_write() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("temp-link");
+        let target = dir.join("target.txt");
+        let secret = dir.join("secret.txt");
+        std::fs::write(&target, "approved\n").unwrap();
+        std::fs::write(&secret, "secret\n").unwrap();
+        let mut legacy = target.as_os_str().to_owned();
+        legacy.push(".harness-write-tmp");
+        symlink(&secret, PathBuf::from(legacy)).unwrap();
+
+        let req = request(
+            target.to_str().unwrap(),
+            serde_json::json!({"mode": "write", "content": "new\n"}),
+        );
+        let outcome = req.execute();
+        assert!(outcome.ok, "{}", outcome.text);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "secret\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_preserve_existing_modes_and_new_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("modes");
+        let existing = dir.join("existing.sh");
+        std::fs::write(&existing, "old\n").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let req = request(
+            existing.to_str().unwrap(),
+            serde_json::json!({"mode": "write", "content": "new\n"}),
+        );
+        assert!(req.execute().ok);
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let private = dir.join("private.txt");
+        std::fs::write(&private, "old\n").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let req = request(
+            private.to_str().unwrap(),
+            serde_json::json!({"mode": "edit", "edits": [{"search": "old", "replace": "new"}]}),
+        );
+        assert!(req.execute().ok);
+        assert_eq!(
+            std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let grouped = dir.join("grouped.txt");
+        std::fs::write(&grouped, "old\n").unwrap();
+        std::fs::set_permissions(&grouped, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let req = request(
+            grouped.to_str().unwrap(),
+            serde_json::json!({"mode": "write", "content": "new\n"}),
+        );
+        assert!(req.execute().ok);
+        assert_eq!(
+            std::fs::metadata(&grouped).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+
+        let created = dir.join("created.txt");
+        let req = request(
+            created.to_str().unwrap(),
+            serde_json::json!({"mode": "write", "content": "new\n"}),
+        );
+        assert!(req.execute().ok);
+        assert_eq!(
+            std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_edit_arrays_are_refused_before_the_file_is_read() {
+        let dir = temp_dir("many-edits");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let edits: Vec<Value> = (0..=MAX_EDIT_PAIRS)
+            .map(|i| serde_json::json!({"search": "x", "replace": i.to_string()}))
+            .collect();
+        let error = WriteFileRequest::parse(&serde_json::json!({
+            "path": target.to_string_lossy(),
+            "mode": "edit",
+            "edits": edits
+        }))
+        .unwrap_err();
+        assert!(error.contains("at most"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_huge_edit_batch_is_refused_before_touching_a_fifo() {
+        let dir = temp_dir("many-edits-fifo");
+        let target = dir.join("fifo-target");
+        make_fifo(&target);
+        let edits: Vec<Value> = (0..=MAX_EDIT_PAIRS)
+            .map(|i| serde_json::json!({"search": "x", "replace": i.to_string()}))
+            .collect();
+        let error = with_timeout(move || {
+            WriteFileRequest::parse(&serde_json::json!({
+                "path": target.to_string_lossy(),
+                "mode": "edit",
+                "edits": edits
+            }))
+        })
+        .expect("the edit limit was checked only after touching the FIFO")
+        .unwrap_err();
+        assert!(error.contains("at most"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_batches_have_a_total_byte_budget() {
+        let dir = temp_dir("edit-bytes");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "a b\n").unwrap();
+        let error = WriteFileRequest::parse(&serde_json::json!({
+            "path": target.to_string_lossy(),
+            "mode": "edit",
+            "edits": [
+                {"search": "a", "replace": "x".repeat(600 * 1024)},
+                {"search": "b", "replace": "y".repeat(600 * 1024)}
+            ]
+        }))
+        .unwrap_err();
+        assert!(error.contains("total limit"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@ pub mod rag;
 pub mod registry;
 pub mod run_cmd;
 pub mod run_sudo_relay;
+pub(crate) mod secure_fs;
 pub mod view_img;
 pub mod web;
 pub mod write_file;

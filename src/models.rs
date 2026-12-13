@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 /// The model a fresh launch falls back to when no persisted default has
 /// been saved yet. "Make Default" in the page overrides it at runtime.
-pub const FALLBACK_MODEL: &str = crate::providers::xai::MODELS[0];
+pub const FALLBACK_MODEL: &str = crate::providers::reflection::MODELS[0];
 
 /// How hard a Grok model thinks before each reply, including before a
 /// tool call. The API default is `high`. Ollama runs ignore this.

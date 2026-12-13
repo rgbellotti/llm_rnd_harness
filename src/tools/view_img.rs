@@ -32,6 +32,11 @@ pub(crate) const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 /// providers and keeps token cost predictable for diagnostics screenshots.
 pub(crate) const MAX_DIMENSION: u32 = 1568;
 
+/// Decode bounds for untrusted image bytes. The source-file cap alone does
+/// not stop a small compressed image from expanding into a huge bitmap.
+const MAX_DECODE_DIMENSION: u32 = 16_384;
+const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Smallest crop side, in pixels, that can be attached on its own. A
 /// thinner selection is a slip of the mouse rather than a region worth
 /// a separate image; the caller falls back to the full image.
@@ -331,16 +336,18 @@ fn scaled_dimensions(width: u32, height: u32, max: u32) -> (u32, u32) {
 /// Read, validate, normalize, and hash one image. CPU-bound (decode and
 /// resize), so callers run it off the async runtime via `spawn_blocking`.
 pub(crate) fn prepare(path: &str) -> Result<PreparedImage, String> {
-    let bytes = std::fs::read(path)
+    let source_path = crate::tools::secure_fs::resolve_existing(std::path::Path::new(path))
         .map_err(|error| format!("cannot read image at {path}: {error}"))?;
+    let file = crate::tools::secure_fs::read_regular_file(&source_path, MAX_IMAGE_BYTES)
+        .map_err(|error| format!("cannot read image at {path}: {error}"))?;
+    let Some(file) = file else {
+        return Err(format!("cannot read image at {path}: file does not exist"));
+    };
+    let source_path = source_path.to_string_lossy().into_owned();
+    let bytes = file.bytes;
     let byte_size = bytes.len() as u64;
     if byte_size == 0 {
         return Err(format!("image at {path} is empty"));
-    }
-    if byte_size > MAX_IMAGE_BYTES as u64 {
-        return Err(format!(
-            "image at {path} is {byte_size} bytes; the cap is {MAX_IMAGE_BYTES} bytes"
-        ));
     }
     // sha256 of the raw bytes, taken at read time — before any conversion.
     let sha256_source = hex(&Sha256::digest(&bytes));
@@ -351,7 +358,16 @@ pub(crate) fn prepare(path: &str) -> Result<PreparedImage, String> {
         .map_err(|_| format!("image at {path} is not a recognized image format (image/* only)"))?;
     let source_mime = source_mime(format).to_string();
 
-    let decoded = image::load_from_memory(&bytes)
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| format!("image at {path} is not a recognized image format (image/* only)"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
         .map_err(|_| format!("image at {path} could not be decoded (corrupt or unsupported)"))?;
     let (original_width, original_height) = (decoded.width(), decoded.height());
     let (width, height) = scaled_dimensions(original_width, original_height, MAX_DIMENSION);
@@ -372,7 +388,7 @@ pub(crate) fn prepare(path: &str) -> Result<PreparedImage, String> {
     let base64 = base64::engine::general_purpose::STANDARD.encode(&png);
 
     Ok(PreparedImage {
-        path: path.to_string(),
+        path: source_path,
         source_mime,
         mime: "image/png".to_string(),
         width,
@@ -597,6 +613,59 @@ mod tests {
         .normalized()
         .expect("region");
         assert!(prepared.crop(&region).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn special_and_oversized_sources_are_refused_before_decoding() {
+        if std::path::Path::new("/dev/zero").exists() {
+            let error = prepare("/dev/zero").unwrap_err();
+            assert!(error.contains("not a regular file"), "{error}");
+        }
+        let dir = std::env::temp_dir();
+        let sparse = dir.join(format!("view_img_sparse_{}.img", std::process::id()));
+        let file = std::fs::File::create(&sparse).unwrap();
+        file.set_len(MAX_IMAGE_BYTES as u64 + 1).unwrap();
+        let error = prepare(sparse.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("above the"), "{error}");
+        let _ = std::fs::remove_file(&sparse);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_source_reads_the_canonical_target() {
+        use std::os::unix::fs::symlink;
+        let real = tmp_file(&tiny_png());
+        let link = std::env::temp_dir().join(format!(
+            "view_img_link_{}_{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        symlink(&real, &link).unwrap();
+        let prepared = prepare(link.to_str().unwrap()).expect("symlink target is an image");
+        assert_eq!(
+            prepared.path,
+            real.canonicalize().unwrap().to_string_lossy().into_owned()
+        );
+        assert!(std::fs::read(&real).is_ok());
+        let _ = std::fs::remove_file(&real);
+        let _ = std::fs::remove_file(&link);
+    }
+
+    #[test]
+    fn decode_dimension_limits_reject_a_compressed_bomb() {
+        let width = MAX_DECODE_DIMENSION + 1;
+        let img = image::RgbaImage::from_fn(width, 1, |_, _| image::Rgba([1, 2, 3, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        let path = tmp_file(&buf.into_inner());
+        let error = prepare(path.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("could not be decoded"), "{error}");
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -1879,7 +1879,7 @@ pub(crate) async fn test_tool_handler(
         // The result text is the same harness-generated line the model
         // would receive after an approved write; the raw window carries
         // the machine-shaped outcome.
-        let request = match crate::tools::write_file::WriteFileRequest::parse(&args) {
+        let request = match crate::tools::write_file::WriteFileRequest::parse_in_background(args).await {
             Ok(r) => r,
             Err(e) => {
                 return (
@@ -1894,15 +1894,20 @@ pub(crate) async fn test_tool_handler(
                     .into_response();
             }
         };
-        let outcome = request.execute();
+        let display_path = request.display_path.clone();
+        let resolved = request.resolved.display().to_string();
+        let mode = request.mode;
+        let before_lines = request.before.as_ref().map(|before| before.lines().count());
+        let after_lines = request.after.lines().count();
+        let outcome = request.execute_in_background().await;
         let raw = serde_json::to_string_pretty(&serde_json::json!({
             "ok": outcome.ok,
             "text": outcome.text.clone(),
-            "path": request.display_path,
-            "resolved": request.resolved.display().to_string(),
-            "mode": request.mode,
-            "before_lines": request.before.as_ref().map(|before| before.lines().count()),
-            "after_lines": request.after.lines().count(),
+            "path": display_path,
+            "resolved": resolved,
+            "mode": mode,
+            "before_lines": before_lines,
+            "after_lines": after_lines,
         }))
         .ok();
         if !outcome.ok {
