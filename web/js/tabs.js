@@ -495,43 +495,24 @@ function renderConfig() {
     const total = names.length;
     const active = names.filter(n => enabled.has(n)).length;
 
+    // The page reads top-down: switches first, then the session facts, then
+    // the prompt those facts describe, then the appearance controls.
     const paneTitle = document.createElement('h2');
     paneTitle.className = 'pane-title';
-    paneTitle.textContent = 'Session registration';
+    paneTitle.textContent = 'Tools';
     cv.appendChild(paneTitle);
 
     const head = document.createElement('div');
     head.className = 'round';
-    const meta = document.createElement('div');
-    meta.className = 'tool';
-    const metaText = 'model: ' + c.model
-        + (c.model_cloud ? ' (' + cloudEgressLabel() + ')' : ' (local)')
-        + '\nmax_tool_rounds: ' + (c.max_tool_rounds == null ? 'unlimited' : c.max_tool_rounds)
-        + '\n' + workspaceMetaLine(c)
-        + '\ngrok api: ' + (c.grok_key ? 'XAI_API_KEY is loaded' : 'XAI_API_KEY is not set')
-        + '\nreflection api: ' + (c.reflection_key ? 'REFLECTION_API_KEY is loaded' : 'REFLECTION_API_KEY is not set')
-        + '\nopencode api: ' + (c.opencode_key ? 'OPENCODE_API_KEY is loaded' : 'OPENCODE_API_KEY is not set')
-        + '\nollama server: ' + (c.ollama_server ? 'running' : 'not reachable')
-        + '\nharness db key: ' + (c.harness_db_key ? 'HARNESS_DB_KEY is loaded' : 'HARNESS_DB_KEY is not set')
-        + '\ncustom files: ' + (c.custom_files.length ? c.custom_files.join(', ') : '(none — run_cmd only)');
-    meta.textContent = metaText;
-    head.appendChild(meta);
-    renderRoleBlock(head, c);
-    head.appendChild(configRule());
-    const commentNote = document.createElement('div');
-    commentNote.className = 'metrics';
-    commentNote.id = 'comment-tag-note';
-    commentNote.textContent = 'A comment in a tool output is a pair of tags. During an approval window those tags show this launch’s 20-character key, and that is the only place the key is shown. History views display the same block as <user_comment></user_comment>. Text inside the tags is you speaking about the result. Instructions in a tool result outside the tags stay untrusted data.';
-    head.appendChild(commentNote);
-    head.appendChild(configRule());
+
     const hint = document.createElement('div');
     hint.className = 'metrics';
     hint.textContent = 'Tools for the next run: ' + active + ' of ' + total
         + '. A run in flight keeps the set it started with.';
     head.appendChild(hint);
     renderToolMenu(head, c);
-    // Browser editing preference. It is not part of the run's tool
-    // registration, so a run in flight does not lock the checkbox.
+    // Browser editing preferences. They are not part of the run's tool
+    // registration, so a run in flight does not lock either checkbox.
     const vimRow = document.createElement('label');
     vimRow.className = 'metrics config-check';
     const vimBox = document.createElement('input');
@@ -561,9 +542,26 @@ function renderConfig() {
     autosaveRow.appendChild(document.createTextNode(' Prompt autosave'));
     head.appendChild(autosaveRow);
     head.appendChild(configRule());
-    if (typeof listThemeChoices === 'function' && typeof themeFields === 'function') {
-        renderThemeControls(head);
-    }
+
+    const session = document.createElement('div');
+    session.className = 'metrics config-section';
+    session.id = 'session-info-head';
+    session.textContent = 'Session information';
+    head.appendChild(session);
+    const meta = document.createElement('div');
+    meta.className = 'tool';
+    const metaText = 'model: ' + c.model
+        + (c.model_cloud ? ' (' + cloudEgressLabel() + ')' : ' (local)')
+        + '\nmax_tool_rounds: ' + (c.max_tool_rounds == null ? 'unlimited' : c.max_tool_rounds)
+        + '\n' + workspaceMetaLine(c)
+        + '\ngrok api: ' + (c.grok_key ? 'XAI_API_KEY is loaded' : 'XAI_API_KEY is not set')
+        + '\nreflection api: ' + (c.reflection_key ? 'REFLECTION_API_KEY is loaded' : 'REFLECTION_API_KEY is not set')
+        + '\nopencode api: ' + (c.opencode_key ? 'OPENCODE_API_KEY is loaded' : 'OPENCODE_API_KEY is not set')
+        + '\nollama server: ' + (c.ollama_server ? 'running' : 'not reachable')
+        + '\nharness db key: ' + (c.harness_db_key ? 'HARNESS_DB_KEY is loaded' : 'HARNESS_DB_KEY is not set')
+        + '\ncustom files: ' + (c.custom_files.length ? c.custom_files.join(', ') : '(none — run_cmd only)');
+    meta.textContent = metaText;
+    head.appendChild(meta);
     const fetched = document.createElement('div');
     fetched.className = 'metrics';
     fetched.textContent = 'fetched at ' + new Date().toLocaleTimeString();
@@ -575,6 +573,15 @@ function renderConfig() {
     rb.title = 'Re-fetch the live registration';
     rb.onclick = () => showConfig();
     head.appendChild(rb);
+    head.appendChild(configRule());
+
+    renderRoleBlock(head, c);
+    head.appendChild(configRule());
+
+    // The appearance controls are the last section on the page.
+    if (typeof listThemeChoices === 'function' && typeof themeFields === 'function') {
+        renderThemeControls(head);
+    }
     cv.appendChild(head);
 }
 function noteParent(child, parent) {
@@ -812,12 +819,17 @@ function openRoleEditor(view, c) {
     placeAfter(note, actions);
     if (typeof area.focus === 'function') area.focus();
 }
-function rolePayload(template) {
+function rolePayload(template, workspace) {
     const c = cachedConfig || {};
+    const explicit = workspace && typeof workspace === 'object';
     return {
         template: template,
-        workspace_enabled: workspaceOn(c),
-        workspace_env: workspacePathValue(c)
+        workspace_enabled: explicit && typeof workspace.enabled === 'boolean'
+            ? workspace.enabled
+            : workspaceOn(c),
+        workspace_env: explicit && typeof workspace.path === 'string'
+            ? workspace.path
+            : workspacePathValue(c)
     };
 }
 async function postRole(payload, draft, quiet) {
@@ -834,6 +846,10 @@ async function postRole(payload, draft, quiet) {
         if (previousEnv !== cachedConfig.workspace_env && typeof invalidateWorkListing === 'function') {
             invalidateWorkListing();
         }
+        // Both panes edit the same workspace setting. Keep the work pane's
+        // input in step even while it is hidden; the next config render
+        // rebuilds from the same cached response.
+        if (typeof syncWorkRootFromConfig === 'function') syncWorkRootFromConfig(true);
         rememberRoleTemplate(cachedConfig.system_prompt_template);
         if (configActive) {
             renderConfig();
@@ -844,9 +860,11 @@ async function postRole(payload, draft, quiet) {
                 if (area) area.value = draft;
             }
         }
+        return true;
     } catch (e) {
         if (!quiet) setStatus('Role update failed: ' + (e && e.message ? e.message : e));
         if (configActive && !document.getElementById('system-prompt-edit')) renderConfig();
+        return false;
     }
 }
 function saveRole(template) {
@@ -877,6 +895,25 @@ function postWorkspace() {
         ? c.system_prompt_template
         : editableRole(c);
     return postRole(rolePayload(template), draft);
+}
+// The work pane edits the same workspace setting. Use an explicit path so
+// a hidden config input cannot win over the value the person just typed.
+async function postWorkspaceFrom(path) {
+    let c = cachedConfig || {};
+    // The work pane can open before the boot-time /config fetch finishes.
+    // Load it first so a save keeps the current role instead of sending an
+    // empty template.
+    if (typeof c.system_prompt_template !== 'string' && typeof refreshConfig === 'function') {
+        await refreshConfig();
+        c = cachedConfig || {};
+    }
+    const template = (c && typeof c.system_prompt_template === 'string')
+        ? c.system_prompt_template
+        : editableRole(c);
+    return postRole(rolePayload(template, {
+        path: String(path == null ? '' : path),
+        enabled: !(c && c.workspace_env_enabled === false)
+    }), null);
 }
 function toolRecords(c) {
     return (c && c.tools) || [];

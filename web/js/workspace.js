@@ -28,6 +28,15 @@ const WORK_ORDER_KEY = 'harness.work.order';
 // Directories the person has collapsed, by workspace-relative path.
 // Right-click toggles; a refresh re-renders but keeps the set.
 const collapsedWorkDirs = new Set();
+// Every directory with children seen in the current workspace. The first
+// listing starts fully condensed; after that only newly appearing
+// directories start condensed, so a refresh never undoes a manual expand.
+const knownWorkDirs = new Set();
+// The work pane edits the same workspace setting as config. Keep an
+// unsaved edit from being overwritten by a background listing refresh.
+let workRootDirty = false;
+let workRootSaved = '';
+let workRootSaving = false;
 
 function loadWorkOrder() {
     try {
@@ -89,14 +98,37 @@ function ensureWorkSkeleton() {
     view.appendChild(titleRow);
     const headRow = document.createElement('div');
     headRow.className = 'work-head-row';
-    // The verbatim workspace root, printed under the title and clickable
-    // to copy like every name below it.
-    const rootEl = document.createElement('span');
-    rootEl.id = 'workRoot';
-    rootEl.className = 'work-root';
-    rootEl.title = 'Click to copy the absolute workspace path';
-    rootEl.onclick = () => copyWorkPath(workRootPath());
-    headRow.appendChild(rootEl);
+    // The workspace is editable here as well as in config. Both inputs
+    // post the same /role payload, so the saved path, the work listing,
+    // and the next run's system prompt stay in step.
+    const rootInput = document.createElement('input');
+    rootInput.type = 'text';
+    rootInput.id = 'workRoot';
+    rootInput.className = 'workspace-path work-root-input';
+    rootInput.spellcheck = false;
+    rootInput.title = 'Workspace directory. Save to list this directory and name it in the system prompt. Relative tool paths and shell commands start here.';
+    rootInput.oninput = () => { workRootDirty = true; };
+    rootInput.onchange = () => saveWorkWorkspace();
+    rootInput.onkeydown = (event) => {
+        if (!event || event.key !== 'Enter') return;
+        if (event.preventDefault) event.preventDefault();
+        saveWorkWorkspace();
+    };
+    headRow.appendChild(rootInput);
+    const save = document.createElement('button');
+    save.className = 'copy-btn';
+    save.type = 'button';
+    save.id = 'workSaveBtn';
+    save.textContent = 'save';
+    save.title = 'Save this workspace directory for the next run';
+    save.onclick = () => saveWorkWorkspace();
+    const reset = document.createElement('button');
+    reset.className = 'copy-btn';
+    reset.type = 'button';
+    reset.id = 'workRootResetBtn';
+    reset.textContent = 'Harness root';
+    reset.title = 'Set the workspace back to the harness launch directory';
+    reset.onclick = () => resetWorkWorkspace();
     const refresh = document.createElement('button');
     refresh.className = 'copy-btn';
     refresh.type = 'button';
@@ -111,10 +143,13 @@ function ensureWorkSkeleton() {
     orderBtn.onclick = () => toggleWorkOrder();
     const actions = document.createElement('span');
     actions.className = 'round-actions';
+    actions.appendChild(save);
+    actions.appendChild(reset);
     actions.appendChild(refresh);
     actions.appendChild(orderBtn);
     headRow.appendChild(actions);
     view.appendChild(headRow);
+    syncWorkRootFromConfig(false);
     const note = document.createElement('p');
     note.id = 'workNote';
     note.className = 'hint';
@@ -124,7 +159,7 @@ function ensureWorkSkeleton() {
     view.appendChild(tree);
     const hint = document.createElement('p');
     hint.className = 'hint';
-    hint.textContent = 'Left-click to copy the full path. Right-click to collapse/expand a subdirectory.';
+    hint.textContent = 'Directories start condensed. Left-click to copy the full path; right-click to expand or condense a subdirectory.';
     view.appendChild(hint);
     if (typeof tree.addEventListener === 'function') {
         tree.addEventListener('click', onWorkTreeClick);
@@ -132,6 +167,55 @@ function ensureWorkSkeleton() {
         // the directory under the pointer. The browser menu is replaced.
         tree.addEventListener('contextmenu', onWorkTreeContextMenu);
     }
+}
+
+function configuredWorkPath() {
+    const c = typeof cachedConfig !== 'undefined' && cachedConfig ? cachedConfig : {};
+    if (c.workspace_env) return String(c.workspace_env);
+    if (c.workspace_dir) return String(c.workspace_dir);
+    return workListing && workListing.root ? String(workListing.root) : '';
+}
+
+// Keep the editable root in step with config. A save forces this so the
+// normalized path the server returns replaces what was typed.
+function syncWorkRootFromConfig(force) {
+    const input = document.getElementById('workRoot');
+    if (!input) return;
+    if (workRootDirty && !force) return;
+    const value = configuredWorkPath();
+    if (value || force) input.value = value;
+    workRootSaved = input.value;
+    workRootDirty = false;
+}
+
+async function saveWorkWorkspace() {
+    const input = document.getElementById('workRoot');
+    if (!input) return false;
+    if (workRootSaving) return false;
+    if (!workRootDirty && input.value === workRootSaved) return true;
+    workRootDirty = true;
+    if (typeof postWorkspaceFrom !== 'function') return false;
+    workRootSaving = true;
+    try {
+        const ok = await postWorkspaceFrom(input.value);
+        if (ok) {
+            workRootSaved = input.value;
+            workRootDirty = false;
+            syncWorkRootFromConfig(true);
+        }
+        return ok;
+    } finally {
+        workRootSaving = false;
+    }
+}
+
+function resetWorkWorkspace() {
+    const input = document.getElementById('workRoot');
+    if (!input) return;
+    const c = typeof cachedConfig !== 'undefined' && cachedConfig ? cachedConfig : {};
+    input.value = c.workspace_dir ? String(c.workspace_dir) : '';
+    workRootDirty = true;
+    saveWorkWorkspace();
 }
 
 // `force` skips the staleness check; the plain call is what opening the
@@ -161,6 +245,7 @@ function invalidateWorkListing() {
     workListing = null;
     workFetchedAt = 0;
     collapsedWorkDirs.clear();
+    knownWorkDirs.clear();
     if (workActive) maybeRefreshWork(true);
 }
 
@@ -168,8 +253,7 @@ function renderWorkListing(listing) {
     const note = document.getElementById('workNote');
     const tree = document.getElementById('workTree');
     if (!tree || !listing) return;
-    const rootEl = document.getElementById('workRoot');
-    if (rootEl) rootEl.textContent = String(listing.root || '');
+    syncWorkRootFromConfig(false);
     if (typeof tree.replaceChildren === 'function') tree.replaceChildren();
     else tree.textContent = '';
     if (listing.error) {
@@ -179,6 +263,9 @@ function renderWorkListing(listing) {
         return;
     }
     const entries = Array.isArray(listing.entries) ? listing.entries : [];
+    // First render of a workspace starts fully condensed. After that the
+    // person's own expand/collapse choices are preserved across refreshes.
+    rememberWorkDirectories(entries, '');
     appendWorkEntries(tree, entries, '', 0);
     if (listing.truncated) {
         const cap = document.createElement('span');
@@ -207,6 +294,23 @@ function orderedWorkEntries(entries) {
         const bName = String((b && b.name) || '').toLowerCase();
         return aName < bName ? -1 : aName > bName ? 1 : 0;
     });
+}
+
+function rememberWorkDirectories(entries, prefix) {
+    for (const entry of entries || []) {
+        if (!entry || !entry.dir) continue;
+        const name = String(entry.name || '');
+        if (!name) continue;
+        const path = prefix + name + '/';
+        const children = Array.isArray(entry.children) ? entry.children : [];
+        if (children.length) {
+            if (!knownWorkDirs.has(path)) {
+                knownWorkDirs.add(path);
+                collapsedWorkDirs.add(path);
+            }
+            rememberWorkDirectories(children, path);
+        }
+    }
 }
 
 function appendWorkEntries(parent, entries, prefix, depth) {

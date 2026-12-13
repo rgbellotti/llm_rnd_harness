@@ -6,6 +6,19 @@ project's versioning is `MAJOR.MINOR` while pre-1.0.
 
 ## [Unreleased]
 
+### Changed
+
+- The config page now leads with the tool switches, Vim keys, and prompt
+  autosave. Session information follows, then the system prompt and its
+  workspace option, with the color editor last. The read-only comment-tag
+  explanation is gone from config; the system prompt already carries it.
+
+- The work pane now has an editable, saved workspace path, with a **save**
+  button, Enter-to-save, and **Harness root** reset. It shares the same
+  `/role` payload as config, so config, the work listing, and the next run's
+  system prompt stay in step. New workspace listings start with every
+  directory condensed; right-click still expands or condenses one.
+
 ## [0.1.2] — 2026-12-13
 
 ### Added

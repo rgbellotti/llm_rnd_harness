@@ -26,6 +26,17 @@ vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(__dirname + '/workspace.js', 'utf8'), sandbox);
 const evaluate = code => vm.runInContext(code, sandbox);
 
+let postedWorkspace = null;
+sandbox.postWorkspaceFrom = async path => {
+    postedWorkspace = String(path);
+    sandbox.cachedConfig = Object.assign({}, sandbox.cachedConfig, {
+        workspace_env: postedWorkspace,
+        system_prompt_template: 'role',
+        workspace_env_enabled: true,
+    });
+    return true;
+};
+
 const listing = {
     root: '/tmp/lab',
     entries: [
@@ -67,12 +78,26 @@ const listing = {
     assert.ok(elements.get('workTree').children.length > 0, 'the tree rendered');
 
     // ---- the rendered layout (dirs first) ----
+    // A fresh workspace starts fully condensed: only the top-level
+    // directories and files show, so the overarching layout is visible.
+    const spans = () => elements.get('workTree').children.filter(el => el.tag === 'span');
+    let lines = spans();
+    assert.equal(lines[0].getAttribute('data-path'), 'docs/');
+    assert.equal(lines[0].textContent, 'docs/');
+    assert.equal(lines[0].className.includes('work-dir'), true);
+    assert.equal(lines[1].getAttribute('data-path'), 'src/');
+    assert.equal(lines[2].getAttribute('data-path'), 'Cargo.lock');
+    assert.equal(lines.find(el => el.getAttribute('data-path') === 'docs/design/'), undefined, 'children start condensed');
+    assert.equal(lines.find(el => el.getAttribute('data-path') === 'src/main.rs'), undefined);
+
+    // Expand everything for the layout assertions. Right-click remains the
+    // real interaction; the set is the same state it toggles.
+    evaluate('collapsedWorkDirs.clear(); renderWorkListing(workListing)');
+    lines = spans();
     // Directories come first with a trailing slash, children nested under
     // two-space indents, files after the directories at each level. The
     // copied path of a directory keeps that trailing slash, so a pasted
     // directory is ready for a filename.
-    const spans = () => elements.get('workTree').children.filter(el => el.tag === 'span');
-    let lines = spans();
     assert.equal(lines[0].getAttribute('data-path'), 'docs/');
     assert.equal(lines[0].textContent, 'docs/');
     assert.equal(lines[0].className.includes('work-dir'), true);
@@ -121,9 +146,9 @@ const listing = {
     await drain();
     assert.equal(copied, '/tmp/lab/docs/');
 
-    // The root path sits in the head row under the pane title — printed
-    // verbatim, click copies the absolute directory with the trailing
-    // slash. The row holds two actions: refresh and the order pill.
+    // The root is an editable workspace input now. Saving it goes through
+    // the same role/workspace payload as config; the tree then follows the
+    // newly selected directory.
     const workView = elements.get('workView');
     const titleRow = workView.children[0];
     assert.equal(titleRow.className, 'work-title-row', 'title and flash share a static row');
@@ -131,13 +156,21 @@ const listing = {
     assert.equal(titleRow.children[1].id, 'workCopyNote');
     assert.equal(titleRow.children.length, 2, 'a second copy does not insert another flash');
     const headRow = workView.children[1];
-    assert.equal(headRow.children[0].id, 'workRoot');
-    assert.equal(headRow.children[0].textContent, '/tmp/lab');
-    assert.equal(headRow.children[1].children.length, 2, 'refresh and order actions in the head row');
-    assert.equal(headRow.children[1].children[1].id, 'workOrderBtn');
-    document.getElementById('workRoot').onclick();
-    await drain();
-    assert.equal(copied, '/tmp/lab/');
+    const rootInput = headRow.children[0];
+    assert.equal(rootInput.id, 'workRoot');
+    assert.equal(rootInput.type, 'text');
+    assert.equal(rootInput.value, '/tmp/lab');
+    const actions = headRow.children[1];
+    assert.equal(actions.children.length, 4, 'save, harness root, refresh, and order actions');
+    assert.equal(actions.children[0].id, 'workSaveBtn');
+    assert.equal(actions.children[1].id, 'workRootResetBtn');
+    assert.equal(actions.children[3].id, 'workOrderBtn');
+    rootInput.value = '/tmp/other-project';
+    evaluate('workRootDirty = true');
+    await evaluate('saveWorkWorkspace()');
+    assert.equal(postedWorkspace, '/tmp/other-project');
+    assert.equal(rootInput.value, '/tmp/other-project', 'the saved path stays in the input');
+    assert.equal(evaluate('workRootDirty'), false);
 
     // A click while text is selected is a selection, not a copy: the
     // person's own dragged selection is left alone.

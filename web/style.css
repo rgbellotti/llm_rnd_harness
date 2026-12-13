@@ -478,6 +478,9 @@
         .work-root { color: var(--h-link, #7ab0d0); cursor: pointer; overflow-wrap: anywhere; }
         .work-root:hover { text-decoration: underline; }
         .work-head-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem 0.65rem; }
+        .work-root-input { flex: 1 1 18rem; min-width: 10rem; margin: 0; }
+        .work-head-row .round-actions { flex-wrap: wrap; }
+        .config-section { margin: 0.5rem 0 0.2rem; color: var(--h-title, #caca8a); font-weight: 600; }
         /* Copy confirmation sits opposite the pane title, in the card's
            lighter surface. It is taken out of flow so showing it cannot
            shift the tree. A long path is cropped from the head in script

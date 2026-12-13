@@ -504,17 +504,17 @@ const showWeb = id => sandbox.showApprovalModal({
         else if (String(child.className || '').split(/\s+/).includes('config-rule')) markers.push('rule');
         else if (String(child.className || '').split(/\s+/).includes('config-check')) markers.push('check');
     }
+    const toolAt = markers.indexOf('tool-menu');
+    const firstCheck = markers.indexOf('check');
+    const sessionAt = markers.indexOf('session-info-head');
+    const promptAt = markers.indexOf('system-prompt-head');
     const sentenceAt = markers.indexOf('workspace-sentence');
-    assert.deepEqual(markers.slice(sentenceAt, sentenceAt + 8), [
-        'workspace-sentence', 'rule', 'comment-tag-note', 'rule', 'tool-menu', 'check', 'check', 'rule'
-    ]);
-    assert.ok(markers.indexOf('theme-presets') > markers.lastIndexOf('rule'));
-    const commentNote = findId(configHead, 'comment-tag-note');
-    // The note explains the comment marker: assert it exists, is
-    // populated, and displays the protocol token. Its sentences are
-    // display wording and may change freely.
-    assert.ok(commentNote.textContent.length > 0, 'the comment marker note is populated');
-    assert.match(commentNote.textContent, /<user_comment><\/user_comment>/);
+    const themeAt = markers.indexOf('theme-presets');
+    assert.ok(toolAt >= 0 && firstCheck > toolAt, 'tool switches lead the config page');
+    assert.ok(sessionAt > firstCheck, 'session information follows the checkboxes');
+    assert.ok(promptAt > sessionAt, 'the system prompt follows session information');
+    assert.ok(sentenceAt > promptAt && themeAt > sentenceAt, 'the color editor is last');
+    assert.equal(findId(configHead, 'comment-tag-note'), null, 'the protocol note lives in the system prompt, not config');
     const restoreBtn = findId(configHead, 'system-prompt-restore');
     assert.equal(restoreBtn.textContent, 'Restore default');
     const promptHead = findId(configHead, 'system-prompt-head');

@@ -419,29 +419,31 @@ active gets a "busy" message instead of interleaving runs.
 ## Work directory
 
 The **work** button on the dashboard opens a pane that prints the selected
-workspace directory: the root's own files first (a download dropped into
-that directory surfaces immediately at the top), then the subdirectories
-fanned out beneath — nine path levels deep, dot entries and the tail of a
-very large tree capped for readability. Right-click collapse/expand follows
-those nine levels. Names at one level are listed before any of them are
-descended, so a deep first folder does not hide later siblings. The listing
-is read when the pane opens, not at startup.
+workspace directory. It starts with every directory condensed: the root's
+own files and the top-level directories show the overarching layout first.
+Right-click a directory to expand it and see its children; a second
+right-click condenses it again. Nine path levels, dot entries, and the tail
+of a very large tree are capped for readability, and names at one level
+are listed before any of them are descended, so a deep first folder does
+not hide later siblings. The listing is read when the pane opens, not at
+startup.
 
-Config's **Workspace environment** field is that directory. It is saved
-beside history (`~/.local/share/harness/workspace.json`, or under
-`XDG_DATA_HOME`) and restored on the next launch, so the harness can be
-aimed at a different project without relaunching from that directory.
-**Harness root** sets it back to the launch directory. The path must be an
-existing directory. Relative tool paths and `run_cmd` start there; the web
-tool and `*.rag.db` corpora stay registered from the harness root.
+The workspace path at the top of the work pane is an editable field. **Save**
+(or Enter) aims the harness at that directory exactly like Config's
+**Workspace environment** field; **Harness root** puts it back to the launch
+directory. Both panes share the saved value and the next run's system
+prompt. The path must be an existing directory. Relative tool paths and
+`run_cmd` start there; the web tool and `*.rag.db` corpora stay registered
+from the harness root. The choice is saved beside history
+(`~/.local/share/harness/workspace.json`, or under `XDG_DATA_HOME`) and
+restored on the next launch.
 
 The listing is one surface with two affordances:
 
 - **Click** a name to copy its full path on disk — the absolute OS path,
   so a paste tells the model exactly where the file or directory is. A
   directory copies with its trailing `/`, so a pasted directory is ready
-  for a filename to follow it. The root path printed under the heading
-  copies the same way. Tools still accept a workspace-relative path
+  for a filename to follow it. Tools still accept a workspace-relative path
   (`run_cmd` runs in the workspace; `view_img` and `write_file` resolve
   relative paths against it); the click copies the absolute form.
 - **Drag** across the lines and the names select as plain text, so several
@@ -450,10 +452,10 @@ The listing is one surface with two affordances:
 
 Two quiet controls shape the display:
 
-- **Right-click a subdirectory** to collapse or expand it — the hover note
+- **Right-click a subdirectory** to expand or condense it — the hover note
   on every directory name names its current state. A folder full of noise
   folds away to one line; left-click still copies, and text selection is
-  untouched.
+  untouched. New workspace listings start with every directory condensed.
 - The **order pill** in the header (`files first` / `dirs first`) flips
   which group leads at every level, remembered per browser. The default
   leads with files, so a project's documents are never buried under its
