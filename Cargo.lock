@@ -1438,6 +1438,7 @@ dependencies = [
  "similar",
  "tokio",
  "tokio-stream",
+ "tower",
  "zeroize",
 ]
 

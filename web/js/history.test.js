@@ -16,13 +16,21 @@ const sandbox = {
         setItem: (key, value) => mem.set(key, String(value)),
     },
     cachedConfig: { history_recording: true },
-    apiFetch: async () => ({
-        ok: true,
-        json: async () => [
-            { id: 'run-done', title: 'finished', status: 'done', created_at: 3 },
-            { id: 'run-1-1793996977405', title: '==== PROMPT ====', status: 'aborted', created_at: 2, rounds: 6, model: 'beam:cloud' },
-        ],
-    }),
+    apiFetch: async url => {
+        assert.equal(url, '/history/page?limit=20&offset=0');
+        return {
+            ok: true,
+            json: async () => ({
+                runs: [
+                    { id: 'run-done', title: 'finished', status: 'done', created_at: 3 },
+                    { id: 'run-1-1793996977405', title: '==== PROMPT ====', status: 'aborted', created_at: 2, rounds: 6, model: 'beam:cloud' },
+                ],
+                total: 2,
+                limit: 20,
+                offset: 0,
+            }),
+        };
+    },
 };
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(__dirname + '/history.js', 'utf8'), sandbox);

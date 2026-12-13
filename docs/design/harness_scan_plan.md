@@ -99,6 +99,10 @@ range, and cover it with a handler test. This is local memory, same class
 as the render cap that already replaced an unbounded body. Do not remove
 the cap.
 
+Status: implemented. `/generate` has a route-local 32 MiB cap
+(`GENERATE_BODY_LIMIT_BYTES`) and a router test that rejects a body as
+soon as it crosses the limit.
+
 ### P1 — History list default
 
 `HistoryDb::list_runs` uses SQLite `LIMIT -1` when the page omits
@@ -108,6 +112,11 @@ makes the History view the slow page, unrelated to Vim.
 Change: the page should request a bounded page (the round window is
 already capped at 16). Keep an explicit "load all" for export. Do not
 cap `GET /history/{id}` — continue and export need the full record.
+
+Status: implemented for the page. The session list and the boot-time
+interrupted-run note both use `/history/page`; `/history` stays the
+explicit unbounded legacy/API form, and `GET /history/{id}` still returns
+the complete record.
 
 ### P2 — `stream.rs` split, only at the next edit
 

@@ -742,8 +742,9 @@ pub(crate) async fn phase_skip_handler(
 }
 
 /// `GET /history` — the recorded sessions, newest first. `?limit=N` caps
-/// the list at the N newest runs; the default is unbounded, because
-/// export and continue always page over the full list.
+/// the list at the N newest runs; the default stays unbounded for legacy
+/// API callers. The page uses `/history/page` so a long archive is never
+/// fetched just to draw the session list or the boot note.
 #[derive(serde::Deserialize)]
 pub(crate) struct HistoryListQuery {
     #[serde(default)]

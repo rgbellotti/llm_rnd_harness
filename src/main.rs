@@ -52,6 +52,11 @@ mod update_check;
 /// were a local-memory DoS.
 const RENDER_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Cap for `POST /generate`. A curated multi-session prompt can exceed
+/// Axum's 2 MB default, but the body must still be bounded: this endpoint
+/// holds the prompt in memory for the run and forwards it to a provider.
+const GENERATE_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+
 /// Cap for `POST /diff`. The differ itself refuses anything past 256 KiB
 /// per side; this stops a larger body from being buffered first.
 const DIFF_BODY_LIMIT_BYTES: usize = 1024 * 1024;
@@ -76,6 +81,15 @@ use server::{
     tools_handler,
 };
 use tools::registry::load_custom_tools;
+
+/// The generate route carries its own body budget. Keeping the layer on
+/// the route (rather than a global default) leaves the small control
+/// endpoints on Axum's tighter default.
+fn generate_route() -> axum::routing::MethodRouter<config::AppState> {
+    post(generate_handler).layer(axum::extract::DefaultBodyLimit::max(
+        GENERATE_BODY_LIMIT_BYTES,
+    ))
+}
 
 fn main() {
     // Before the runtime, so re-exec is not racing other threads. This also
@@ -366,7 +380,7 @@ async fn async_main() {
 
     let app = Router::new()
         .route("/", get(index_html))
-        .route("/generate", post(generate_handler))
+        .route("/generate", generate_route())
         .route(
             "/render",
             post(render_handler).layer(axum::extract::DefaultBodyLimit::max(
@@ -460,6 +474,60 @@ mod browser_open_tests {
         let (program, url) = super::browser_open_command("http://127.0.0.1:3239/?t=abc");
         assert_eq!(program, "xdg-open");
         assert_eq!(url, "http://127.0.0.1:3239/?t=abc");
+    }
+}
+
+#[cfg(test)]
+mod request_limit_tests {
+    use super::*;
+    use axum::{
+        body::{Body, Bytes},
+        http::{Request, StatusCode, header},
+    };
+    use std::{
+        collections::HashMap,
+        sync::{Arc, atomic::AtomicU64},
+    };
+    use tokio::sync::{Mutex, Semaphore};
+    use tower::ServiceExt as _;
+
+    fn test_state() -> config::AppState {
+        config::AppState {
+            ollama: Ollama::default(),
+            web_runner: "/bin/echo".into(),
+            semaphore: Arc::new(Semaphore::new(1)),
+            enabled_tools: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+            approve_calls: config::empty_tool_set(),
+            approve_outputs: config::empty_tool_set(),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            run_counter: Arc::new(AtomicU64::new(1)),
+            runs: Arc::new(Mutex::new(HashMap::new())),
+            stop_flags: Arc::new(Mutex::new(HashMap::new())),
+            stop_next: Arc::new(Mutex::new(None)),
+            history: HistoryDb::open(":memory:"),
+            memory: memory::MemoryDb::open(":memory:"),
+            tool_policy_path: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_body_is_capped_before_it_reaches_the_handler() {
+        let app = Router::new()
+            .route("/generate", generate_route())
+            .with_state(test_state());
+        // One MiB chunks keep the test from allocating the whole 32 MiB
+        // body. The route must reject as soon as the limit is crossed.
+        let chunk = Bytes::from(vec![b'a'; 1024 * 1024]);
+        let count = GENERATE_BODY_LIMIT_BYTES / chunk.len() + 1;
+        let stream = tokio_stream::iter(
+            (0..count).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+        );
+        let request = Request::post("/generate")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(stream))
+            .expect("request");
+        let response = app.oneshot(request).await.expect("route response");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
 

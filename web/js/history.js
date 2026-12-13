@@ -56,11 +56,14 @@ async function noteInterruptedRun() {
     if (typeof cachedConfig !== 'undefined' && cachedConfig && cachedConfig.history_recording === false) return;
     let runs;
     try {
-        const res = await apiFetch('/history');
+        // Boot only needs the newest page. The legacy /history endpoint
+        // defaults to every run, which makes a long archive slow to open.
+        const res = await apiFetch('/history/page?limit=' + HISTORY_PAGE_SIZE + '&offset=0');
         if (!res.ok) return;
-        runs = await res.json();
+        const page = await res.json();
+        runs = page && Array.isArray(page.runs) ? page.runs : null;
     } catch (e) { return; }
-    if (!Array.isArray(runs)) return;
+    if (!runs) return;
     const interrupted = runs.find(run => run && run.status === 'aborted');
     if (!interrupted || interrupted.id === seenInterruptedId()) return;
     const openHere = typeof sessions !== 'undefined' && sessions.some(s => s && s.runId === interrupted.id);
