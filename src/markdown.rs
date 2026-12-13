@@ -8,6 +8,21 @@
 // included), so tool-output-shaped markup smuggled via prompt injection
 // cannot become live markup. Class exceptions are Prism `language-*` on
 // fenced code blocks and the math placeholders rendered locally by KaTeX.
+/// Largest model-response source rendered as markdown in one block. Larger
+/// blocks stay plain text so a huge answer cannot multiply into a huge HTML
+/// tree, prism pass, or math pass.
+pub(crate) const MAX_RENDER_BYTES: usize = 4 * 1024 * 1024;
+
+/// More lines than this stay a plain-text excerpt. A newline-only block
+/// would otherwise allocate a line table and closing-delimiter indexes
+/// several times larger than its source.
+const MAX_RENDER_LINES: usize = 262_144;
+
+/// Bound table expansion. Padding every row to a huge header width, or
+/// rendering millions of rows, can be quadratic in the source size.
+const MAX_TABLE_COLUMNS: usize = 64;
+const MAX_TABLE_CELLS: usize = 16_384;
+
 const MODEL_HTML_TAGS: &[&str] = &[
     "ul", "ol", "li", "table", "thead", "tbody", "tr", "th", "td", "a", "b", "strong", "i", "em",
     "code", "pre", "br", "p", "span", "h1", "h2", "h3", "h4",
@@ -103,6 +118,22 @@ fn escape_html(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Bounded plain-text fallback when the markdown budget cannot safely be
+/// spent. The result is already in the allowlisted subset.
+fn render_excerpt(raw: &str, max_bytes: usize, notice: &str) -> String {
+    let mut end = raw.len().min(max_bytes);
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + notice.len() + 32);
+    out.push_str("<p>");
+    out.push_str(&escape_html(&raw[..end]));
+    out.push_str("</p>\n<p>");
+    out.push_str(&escape_html(notice));
+    out.push_str("</p>\n");
+    out
+}
+
 /// Inline markdown for model responses: `` `code` `` spans and `**bold**`.
 /// Code spans are extracted first so `**` inside them is left alone.
 /// Unmatched markers pass through as literal text.
@@ -139,12 +170,21 @@ fn parse_inline_math(s: &str) -> String {
     let mut out = String::new();
     let mut plain_start = 0;
     let mut cursor = 0;
+    // A failed `\)` search from one `\(` means every later `\(` also has
+    // no close. Remember that instead of rescanning the same suffix for
+    // every opener (the old quadratic case for repeated `\(`).
+    let mut paren_close_missing = false;
     while cursor < s.len() {
         let rest = &s[cursor..];
         let pair = if let Some(after_open) = rest.strip_prefix("\\(") {
-            after_open
-                .find("\\)")
-                .map(|close| (cursor + 2, cursor + 2 + close, 2))
+            if paren_close_missing {
+                None
+            } else if let Some(close) = after_open.find("\\)") {
+                Some((cursor + 2, cursor + 2 + close, 2))
+            } else {
+                paren_close_missing = true;
+                None
+            }
         } else if is_single_math_dollar(s, cursor) {
             s[cursor + 1..]
                 .char_indices()
@@ -216,10 +256,11 @@ fn is_table_delimiter(line: &str) -> bool {
     !core.is_empty() && core.contains('-') && core.chars().all(|c| c == '-' || c == ':' || c == '|')
 }
 
-fn split_row(line: &str) -> Vec<String> {
+fn split_row(line: &str, max_cells: usize) -> Vec<String> {
     line.trim()
         .trim_matches('|')
         .split('|')
+        .take(max_cells)
         .map(|c| c.trim().to_string())
         .collect()
 }
@@ -263,7 +304,38 @@ fn heading_tag(line: &str) -> Option<(&str, &str)> {
 /// Fenced blocks are never converted (so `#include` or `*ptr` in code
 /// samples can't trigger headings or bullets).
 pub(crate) fn markdown_to_html(raw: &str) -> String {
+    if raw.len() > MAX_RENDER_BYTES {
+        return render_excerpt(
+            raw,
+            MAX_RENDER_BYTES,
+            "Rendering stopped: the response exceeded the 4 MiB source budget.",
+        );
+    }
+    // Count before collecting so an adversarial newline flood cannot
+    // allocate a multi-million-entry line table first.
+    let line_count = raw.lines().count();
+    if line_count > MAX_RENDER_LINES {
+        return render_excerpt(
+            raw,
+            MAX_RENDER_BYTES,
+            "Rendering stopped: the response had too many lines.",
+        );
+    }
     let lines: Vec<&str> = raw.lines().collect();
+    // Next closing delimiter at or after each line. Without this, a line
+    // `\[` with no `\]` ahead would scan the rest of the document once per
+    // opener (quadratic). One reverse pass answers every lookup.
+    let mut next_bracket_close = vec![usize::MAX; lines.len() + 1];
+    let mut next_dollar_close = vec![usize::MAX; lines.len() + 1];
+    for i in (0..lines.len()).rev() {
+        next_bracket_close[i] = next_bracket_close[i + 1];
+        next_dollar_close[i] = next_dollar_close[i + 1];
+        match lines[i].trim() {
+            "\\]" => next_bracket_close[i] = i,
+            "$$" => next_dollar_close[i] = i,
+            _ => {}
+        }
+    }
     let mut out = String::with_capacity(raw.len() + 64);
     let mut list: Option<&str> = None;
     let mut fence: Vec<&str> = Vec::new();
@@ -308,22 +380,21 @@ pub(crate) fn markdown_to_html(raw: &str) -> String {
 
         // Keep TeX display blocks intact across blank lines. The browser
         // renders these placeholders after the HTML allowlist is applied.
-        let delimiter = match trimmed {
-            "\\[" => Some("\\]"),
-            "$$" => Some("$$"),
-            _ => None,
+        // The precomputed next-close index keeps this lookup O(1).
+        let close = match trimmed {
+            "\\[" => next_bracket_close[i + 1],
+            "$$" => next_dollar_close[i + 1],
+            _ => usize::MAX,
         };
-        if let Some(close) = delimiter {
-            if let Some(end) = (i + 1..lines.len()).find(|&j| lines[j].trim() == close) {
-                if let Some(tag) = list.take() {
-                    out.push_str(&format!("</{tag}>\n"));
-                }
-                out.push_str("<p class=\"math-display\">");
-                out.push_str(&escape_html(lines[i + 1..end].join("\n").trim()));
-                out.push_str("</p>\n");
-                i = end + 1;
-                continue 'lines;
+        if close != usize::MAX {
+            if let Some(tag) = list.take() {
+                out.push_str(&format!("</{tag}>\n"));
             }
+            out.push_str("<p class=\"math-display\">");
+            out.push_str(&escape_html(lines[i + 1..close].join("\n").trim()));
+            out.push_str("</p>\n");
+            i = close + 1;
+            continue 'lines;
         }
         for (open, close) in [("\\[", "\\]"), ("$$", "$$")] {
             if trimmed.starts_with(open)
@@ -348,8 +419,9 @@ pub(crate) fn markdown_to_html(raw: &str) -> String {
             if let Some(tag) = list.take() {
                 out.push_str(&format!("</{tag}>\n"));
             }
-            let header = split_row(line);
+            let header = split_row(line, MAX_TABLE_COLUMNS);
             let ncols = header.len().max(1);
+            let mut table_cells = header.len();
             out.push_str("<table>\n<thead>\n<tr>");
             for cell in &header {
                 out.push_str("<th>");
@@ -359,7 +431,10 @@ pub(crate) fn markdown_to_html(raw: &str) -> String {
             out.push_str("</tr>\n</thead>\n<tbody>\n");
             i += 2;
             while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
-                let mut cells = split_row(lines[i]);
+                if table_cells.saturating_add(ncols) > MAX_TABLE_CELLS {
+                    break;
+                }
+                let mut cells = split_row(lines[i], ncols);
                 cells.resize(ncols, String::new());
                 out.push_str("<tr>");
                 for cell in cells.iter().take(ncols) {
@@ -368,6 +443,7 @@ pub(crate) fn markdown_to_html(raw: &str) -> String {
                     out.push_str("</td>");
                 }
                 out.push_str("</tr>\n");
+                table_cells += ncols;
                 i += 1;
             }
             out.push_str("</tbody>\n</table>\n");
@@ -625,5 +701,59 @@ mod markdown_tests {
         // The refused links keep their text but lose the href.
         assert!(clean.contains("ftp</a>"), "{clean}");
         assert!(clean.contains("geo</a>"), "{clean}");
+    }
+
+    fn with_timeout(input: String) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(markdown_to_html(&input));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("markdown rendering did not finish within the budget")
+    }
+
+    #[test]
+    fn unclosed_inline_math_openers_are_linear() {
+        let html = with_timeout("\\(".repeat(100_000));
+        assert!(html.starts_with("<p>"), "{}", &html[..html.len().min(80)]);
+        assert!(html.contains("\\("));
+    }
+
+    #[test]
+    fn unclosed_display_math_openers_are_linear() {
+        let html = with_timeout("\\[\n".repeat(20_000));
+        assert!(html.contains(r"\["));
+    }
+
+    #[test]
+    fn wide_and_tall_tables_are_bounded() {
+        let mut raw = String::from("|");
+        raw.push_str(&"h|".repeat(10_000));
+        raw.push('\n');
+        raw.push_str("|---|\n");
+        for _ in 0..10_000 {
+            raw.push_str("|x|\n");
+        }
+        let html = with_timeout(raw);
+        assert!(html.contains("<table>"), "{}", &html[..html.len().min(80)]);
+        assert!(
+            html.matches("<td>").count() <= MAX_TABLE_CELLS,
+            "table cells were not capped"
+        );
+        assert!(html.len() < 2 * 1024 * 1024, "{} bytes", html.len());
+    }
+
+    #[test]
+    fn over_budget_sources_stay_escaped_and_bounded() {
+        let raw = "&".repeat(MAX_RENDER_BYTES + 1);
+        let html = with_timeout(raw);
+        assert!(html.starts_with("<p>&amp;"), "{}", &html[..html.len().min(80)]);
+        assert!(html.contains("4 MiB source budget"), "{}", &html[..html.len().min(120)]);
+        assert!(html.len() <= MAX_RENDER_BYTES * 5 + 256, "{} bytes", html.len());
+
+        let raw = "a\n".repeat(MAX_RENDER_LINES + 1);
+        let html = with_timeout(raw);
+        assert!(html.contains("too many lines"), "{}", &html[..html.len().min(120)]);
+        assert!(html.len() <= MAX_RENDER_BYTES * 5 + 256, "{} bytes", html.len());
     }
 }

@@ -21,6 +21,104 @@ pub(crate) mod opencode;
 pub(crate) mod reflection;
 pub(crate) mod xai;
 
+/// Hard cap for one provider SSE/NDJSON line (an event or a chat record).
+/// The parser keeps only an incomplete trailing line, so this is also the
+/// maximum partial-line buffer a provider can grow.
+pub(crate) const MAX_PROVIDER_EVENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Tool calls accepted from one provider response. The Chat Completions
+/// transport assembles fragmented calls internally, so it must enforce the
+/// same bound before the tool loop can see the finished batch.
+pub(crate) const MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
+
+/// Total serialized tool-call payload accepted from one provider response.
+/// Arguments are the bulk of this; ids and names count too so a provider
+/// cannot move the same unbounded data into metadata.
+pub(crate) const MAX_TOOL_CALL_BYTES_PER_RESPONSE: usize = 4 * 1024 * 1024;
+
+/// One tool call's serialized arguments.
+pub(crate) const MAX_TOOL_ARG_BYTES_PER_CALL: usize = 1024 * 1024;
+
+/// Cumulative wire bytes accepted from one provider response, including
+/// empty keep-alive events. This stops a peer that streams forever without
+/// ever producing model output.
+pub(crate) const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// A non-streaming response can carry a whole round at once.
+pub(crate) const MAX_PROVIDER_NONSTREAM_BYTES: usize = 64 * 1024 * 1024;
+
+/// Error bodies are only for diagnostics; do not buffer an unbounded one.
+pub(crate) const MAX_PROVIDER_ERROR_BYTES: usize = 64 * 1024;
+
+/// Prefix on stream errors caused by a size budget. The tool loop treats
+/// these as fatal for the round instead of retrying a non-streaming call.
+pub(crate) const STREAM_LIMIT_ERROR_PREFIX: &str = "provider stream limit:";
+
+/// Read a response body without letting a provider grow memory past
+/// `max_bytes`. The content-length check only avoids the body transfer;
+/// the streaming count is the authority for chunked/compressed responses.
+pub(crate) async fn read_body_capped(
+    response: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    use tokio_stream::StreamExt as _;
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(format!(
+            "{label} exceeded the {max_bytes} byte response limit"
+        ));
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("{label} body read failed: {error}"))?;
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{label} exceeded the {max_bytes} byte response limit"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Error text is diagnostic and bounded; a refused response must not be
+/// able to allocate an unbounded string before it is clipped for display.
+/// Keep the beginning, which usually carries the provider's explanation.
+pub(crate) async fn read_error_text(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> String {
+    use tokio_stream::StreamExt as _;
+    let mut body = Vec::new();
+    let mut truncated = false;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            break;
+        };
+        let remaining = max_bytes.saturating_sub(body.len());
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let take = remaining.min(chunk.len());
+        body.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            truncated = true;
+            break;
+        }
+    }
+    let mut text = String::from_utf8_lossy(&body).into_owned();
+    if truncated {
+        text.push_str("\n... [error body truncated]");
+    }
+    text
+}
+
 /// Which transport adapter serves a provider.
 pub(crate) enum Transport {
     /// The Ollama daemon (local or the `:cloud` catalog): NDJSON on
@@ -550,32 +648,50 @@ pub(crate) fn secret_env_vars() -> impl Iterator<Item = &'static str> {
 /// decoded. Returns `None` when the head of the buffer is an incomplete
 /// multibyte character — a TCP chunk can split one mid-sequence, and the
 /// rest must wait for the next chunk. Permanently invalid bytes are
-/// dropped one at a time rather than stalling the stream; both transports
-/// feed through this so a split character costs at most a few held-back
-/// bytes, never the whole chunk (complete lines included) that a
+/// skipped rather than stalling the stream; both transports feed through
+/// this so a split character costs at most a few held-back bytes, never
+/// the whole chunk (complete lines included) that a
 /// from_utf8-and-continue read would have discarded.
 pub(crate) fn take_decodable(bytes: &mut Vec<u8>) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
-    let (valid_up_to, error_len) = match std::str::from_utf8(bytes) {
-        Ok(_) => (bytes.len(), None),
-        Err(error) => (error.valid_up_to(), error.error_len()),
-    };
-    if valid_up_to == 0 {
-        if error_len.is_some() {
-            // Not a split character: an invalid byte. Skip it and keep
-            // going instead of dropping everything after it.
-            bytes.remove(0);
-            return Some(String::new());
+    // One pass: copy valid segments, skip invalid sequences, and leave a
+    // trailing partial multibyte sequence for the next chunk. The old
+    // per-byte `remove(0)` was quadratic on an invalid-byte flood.
+    let mut out = String::new();
+    let mut consumed = 0usize;
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                consumed += rest.len();
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    // The valid prefix ends exactly at a character boundary.
+                    out.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or(""));
+                    consumed += valid;
+                    rest = &rest[valid..];
+                }
+                match error.error_len() {
+                    Some(invalid) => {
+                        consumed += invalid;
+                        rest = &rest[invalid..];
+                    }
+                    None => break, // partial character; wait for more bytes
+                }
+            }
         }
-        // A partial character: hold the bytes for the next chunk.
+    }
+    if consumed == 0 {
         return None;
     }
-    // `valid_up_to` is a character boundary, so this is lossless.
-    let text = String::from_utf8_lossy(&bytes[..valid_up_to]).into_owned();
-    bytes.drain(..valid_up_to);
-    Some(text)
+    bytes.drain(..consumed);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -922,7 +1038,8 @@ mod tests {
     #[test]
     fn an_invalid_byte_is_skipped_and_the_rest_still_decodes() {
         let mut bytes: Vec<u8> = vec![0xff, b'a'];
-        assert_eq!(take_decodable(&mut bytes).as_deref(), Some(""));
+        // One pass skips the invalid byte and decodes the suffix instead
+        // of removing one byte per call (quadratic on a flood).
         assert_eq!(take_decodable(&mut bytes).as_deref(), Some("a"));
         assert_eq!(take_decodable(&mut bytes), None);
     }
@@ -932,5 +1049,31 @@ mod tests {
         let mut bytes: Vec<u8> = "plain ascii line\n".as_bytes().to_vec();
         assert_eq!(take_decodable(&mut bytes).as_deref(), Some("plain ascii line\n"));
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn invalid_byte_floods_decode_in_one_pass() {
+        let mut bytes = vec![0xff; 100_000];
+        assert_eq!(take_decodable(&mut bytes).as_deref(), Some(""));
+        assert!(bytes.is_empty());
+
+        let mut bytes = vec![0xff; 100_000];
+        bytes.extend_from_slice("ok".as_bytes());
+        assert_eq!(take_decodable(&mut bytes).as_deref(), Some("ok"));
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn only_the_incomplete_utf8_tail_is_held_back() {
+        for split in 1.."世".len() {
+            let mut bytes = b"prefix ".to_vec();
+            bytes.extend_from_slice(&"世".as_bytes()[..split]);
+            let text = take_decodable(&mut bytes).expect("complete prefix");
+            assert_eq!(text, "prefix ");
+            assert_eq!(bytes, "世".as_bytes()[..split]);
+            bytes.extend_from_slice(&"世".as_bytes()[split..]);
+            assert_eq!(take_decodable(&mut bytes).as_deref(), Some("世"));
+            assert!(bytes.is_empty());
+        }
     }
 }

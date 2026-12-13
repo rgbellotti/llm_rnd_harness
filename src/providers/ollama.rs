@@ -12,6 +12,7 @@ use super::{CatalogFormat, ProviderSpec, Transport};
 
 use ollama_rs::Ollama;
 use ollama_rs::generation::chat::ChatMessageResponse;
+use std::time::Duration;
 
 /// Ollama cloud models. Each one sends prompts and tool outputs off
 /// this machine. Ollama offers them on a Pro plan or a pre-paid
@@ -92,8 +93,16 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
 };
 
 fn http_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::LazyLock<reqwest::Client> =
-        std::sync::LazyLock::new(reqwest::Client::new);
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            // A reasoning model can sit open for a long time, but not
+            // forever. Stop drops the request future; this is the backstop
+            // for a peer that accepts the connection and never finishes.
+            .timeout(Duration::from_secs(3600))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
     &CLIENT
 }
 
@@ -112,9 +121,10 @@ pub(crate) async fn send_chat(
         .await
         .map_err(|error| error.to_string())?;
     if !response.status().is_success() {
-        return Err(response.text().await.unwrap_or_default());
+        return Err(super::read_error_text(response, super::MAX_PROVIDER_ERROR_BYTES).await);
     }
-    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    let bytes =
+        super::read_body_capped(response, super::MAX_PROVIDER_NONSTREAM_BYTES, "Ollama").await?;
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
@@ -133,9 +143,10 @@ pub(crate) async fn send_systemone(
         .await
         .map_err(|error| error.to_string())?;
     if !response.status().is_success() {
-        return Err(response.text().await.unwrap_or_default());
+        return Err(super::read_error_text(response, super::MAX_PROVIDER_ERROR_BYTES).await);
     }
-    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    let bytes =
+        super::read_body_capped(response, super::MAX_PROVIDER_NONSTREAM_BYTES, "Ollama").await?;
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
@@ -143,7 +154,8 @@ pub(crate) async fn send_systemone(
 pub(crate) async fn send_chat_stream(
     ollama: &Ollama,
     body: &serde_json::Value,
-) -> Result<tokio_stream::wrappers::ReceiverStream<Result<ChatMessageResponse, ()>>, String> {
+) -> Result<tokio_stream::wrappers::ReceiverStream<Result<ChatMessageResponse, String>>, String>
+{
     let url = format!("{}api/chat", ollama.url_str());
     let response = http_client()
         .post(url)
@@ -152,7 +164,7 @@ pub(crate) async fn send_chat_stream(
         .await
         .map_err(|error| error.to_string())?;
     if !response.status().is_success() {
-        return Err(response.text().await.unwrap_or_default());
+        return Err(super::read_error_text(response, super::MAX_PROVIDER_ERROR_BYTES).await);
     }
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(read_chat_stream(response, tx));
@@ -163,30 +175,59 @@ pub(crate) async fn send_chat_stream(
 /// a trailing partial line, and a hard error only when the body itself fails.
 async fn read_chat_stream(
     response: reqwest::Response,
-    tx: tokio::sync::mpsc::Sender<Result<ChatMessageResponse, ()>>,
+    tx: tokio::sync::mpsc::Sender<Result<ChatMessageResponse, String>>,
 ) {
     use tokio_stream::StreamExt as _;
     let mut buffer = String::new();
     // Raw bytes waiting for a split multibyte character to complete, so
     // a chunk boundary never costs the finished lines around it.
     let mut pending: Vec<u8> = Vec::new();
+    let mut scanned = 0usize;
+    let mut received = 0usize;
     let mut bytes = response.bytes_stream();
     while let Some(chunk) = bytes.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => {
                 eprintln!("Failed to read response: {error}");
-                let _ = tx.send(Err(())).await;
+                let _ = tx
+                    .send(Err(format!("Ollama stream read failed: {error}")))
+                    .await;
                 return;
             }
         };
+        received = received.saturating_add(chunk.len());
+        if received > super::MAX_PROVIDER_RESPONSE_BYTES {
+            let _ = tx
+                .send(Err(format!(
+                    "{} Ollama stream exceeded the {} byte response limit",
+                    super::STREAM_LIMIT_ERROR_PREFIX,
+                    super::MAX_PROVIDER_RESPONSE_BYTES
+                )))
+                .await;
+            return;
+        }
         pending.extend_from_slice(&chunk);
         while let Some(text) = super::take_decodable(&mut pending) {
             buffer.push_str(&text);
             let mut start = 0;
-            while let Some(pos) = buffer[start..].find('\n') {
-                let end = start + pos;
-                let line = buffer[start..end].trim();
+            while let Some(pos) = buffer[scanned..].find('\n') {
+                let end = scanned + pos;
+                let line_start = start;
+                let line_bytes = end - line_start;
+                start = end + 1;
+                scanned = start;
+                if line_bytes > super::MAX_PROVIDER_EVENT_BYTES {
+                    let _ = tx
+                        .send(Err(format!(
+                            "{} Ollama stream event exceeded the {} byte limit",
+                            super::STREAM_LIMIT_ERROR_PREFIX,
+                            super::MAX_PROVIDER_EVENT_BYTES
+                        )))
+                        .await;
+                    return;
+                }
+                let line = buffer[line_start..end].trim();
                 if !line.is_empty() {
                     match serde_json::from_str::<ChatMessageResponse>(line) {
                         Ok(parsed) => {
@@ -197,10 +238,20 @@ async fn read_chat_stream(
                         Err(error) => eprintln!("Failed to deserialize response: {error}"),
                     }
                 }
-                start = end + 1;
             }
             if start > 0 {
-                buffer = buffer[start..].to_string();
+                buffer.drain(..start);
+            }
+            scanned = buffer.len();
+            if buffer.len() > super::MAX_PROVIDER_EVENT_BYTES {
+                let _ = tx
+                    .send(Err(format!(
+                        "{} Ollama stream event exceeded the {} byte limit",
+                        super::STREAM_LIMIT_ERROR_PREFIX,
+                        super::MAX_PROVIDER_EVENT_BYTES
+                    )))
+                    .await;
+                return;
             }
         }
     }

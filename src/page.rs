@@ -10,16 +10,18 @@ use axum::{
 use crate::config::{AppState, InstalledModels, current_model, installed_models, model_groups_json};
 
 // Frontend sources live in `web/` (markup, styles, one module per concern)
-// and are assembled into one response. A debug build reads them from disk
-// on each request, so a browser refresh picks up script and style edits.
-// A release build keeps the copies compiled in below. Load order is the
-// module contract (plain script, no bundler): core -> icon -> tabs ->
-// tooltest -> vim -> modelmenu -> rounds -> subtabs -> prompt -> approval ->
-// prism-manual -> vendored Prism core + languages -> vendored KaTeX ->
-// highlight -> stream -> scroll -> blockwindow -> toolwindow -> storage ->
-// history -> memory -> decision -> workspace -> boot. Prism is vendored
-// under `web/vendor/` (no CDN, offline-safe); `prism-manual.js` must
-// precede the core.
+// and are assembled into one response. The compiled-in copies below are
+// what every build serves by default. A debug build reads the workspace
+// copies only when HARNESS_DEV_ASSETS=1, so an agent-writable workspace
+// cannot silently turn the next browser refresh into privileged script
+// execution. That opt-in exists for UI development; it is not a production
+// mode. Load order is the module contract (plain script, no bundler): core
+// -> icon -> tabs -> tooltest -> vim -> modelmenu -> rounds -> subtabs ->
+// prompt -> approval -> prism-manual -> vendored Prism core + languages ->
+// vendored KaTeX -> highlight -> stream -> scroll -> blockwindow ->
+// toolwindow -> storage -> history -> memory -> decision -> workspace ->
+// boot. Prism is vendored under `web/vendor/` (no CDN, offline-safe);
+// `prism-manual.js` must precede the core.
 // `WEB_JS_FILES` must stay in the same order as `APP_JS`.
 pub(crate) const TEMPLATE: &str = include_str!("../web/index.html");
 pub(crate) const STYLE: &str = include_str!("../web/style.css");
@@ -143,15 +145,35 @@ pub(crate) fn read_web_page() -> Result<(String, String, String), std::io::Error
     Ok((html, css, js))
 }
 
+#[cfg(any(debug_assertions, test))]
+fn dev_assets_flag(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+#[cfg(any(debug_assertions, test))]
+fn dev_assets_enabled() -> bool {
+    dev_assets_flag(std::env::var("HARNESS_DEV_ASSETS").ok().as_deref())
+}
+
 fn page_sources() -> (
     std::borrow::Cow<'static, str>,
     std::borrow::Cow<'static, str>,
     std::borrow::Cow<'static, str>,
 ) {
-    // Debug reads the files so a refresh shows JS edits. A missing file
-    // falls back to the copy compiled into this binary.
+    // The default is the compiled-in page. A debug build may opt into the
+    // workspace copies for UI development, but that explicitly lets code
+    // written in the workspace run with this page's token.
     #[cfg(debug_assertions)]
-    if let Ok((html, css, js)) = read_web_page() {
+    if dev_assets_enabled()
+        && let Ok((html, css, js)) = read_web_page()
+    {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            eprintln!(
+                "WARNING: HARNESS_DEV_ASSETS=1 serves UI files from the workspace. \
+                 Code written there can act with this page's token on the next refresh."
+            );
+        });
         return (
             std::borrow::Cow::Owned(html),
             std::borrow::Cow::Owned(css),
@@ -315,4 +337,26 @@ pub async fn index_html(State(state): State<AppState>) -> impl IntoResponse {
         }
     };
     page_response(&installed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_assets_are_an_explicit_debug_opt_in() {
+        assert!(!dev_assets_flag(None));
+        assert!(!dev_assets_flag(Some("")));
+        assert!(!dev_assets_flag(Some("0")));
+        assert!(!dev_assets_flag(Some("true")));
+        assert!(dev_assets_flag(Some("1")));
+        // In the normal test environment the default page is the
+        // compiled-in one, not the agent-writable workspace copy.
+        if !dev_assets_enabled() {
+            let (template, style, js) = page_sources();
+            assert!(matches!(template, std::borrow::Cow::Borrowed(_)));
+            assert!(matches!(style, std::borrow::Cow::Borrowed(_)));
+            assert!(matches!(js, std::borrow::Cow::Borrowed(_)));
+        }
+    }
 }

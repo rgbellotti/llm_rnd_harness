@@ -32,6 +32,116 @@ use crate::{
     },
 };
 
+/// Per-round budget for model-visible answer/reasoning text. A provider
+/// that streams past this is stopped instead of being allowed to grow the
+/// transcript, history row, and browser without bound.
+const MAX_MODEL_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+/// Tool calls accepted from one provider response.
+const MAX_TOOL_CALLS_PER_ROUND: usize = crate::providers::MAX_TOOL_CALLS_PER_RESPONSE;
+/// Total serialized tool-call payload accepted in one round.
+const MAX_TOOL_CALL_BYTES_PER_ROUND: usize =
+    crate::providers::MAX_TOOL_CALL_BYTES_PER_RESPONSE;
+/// One tool call's serialized arguments. Larger calls are refused before
+/// they are recorded or executed.
+const MAX_TOOL_ARG_BYTES: usize = crate::providers::MAX_TOOL_ARG_BYTES_PER_CALL;
+
+/// A single run may span many tool rounds. These cumulative caps keep the
+/// whole transcript bounded even when each individual round is legal.
+const MAX_RUN_CONTENT_BYTES: usize = 4 * MAX_MODEL_BLOCK_BYTES;
+const MAX_RUN_THINKING_BYTES: usize = 4 * MAX_MODEL_BLOCK_BYTES;
+const MAX_RUN_TOOL_CALLS: usize = 4 * MAX_TOOL_CALLS_PER_ROUND;
+const MAX_RUN_TOOL_BYTES: usize = 4 * MAX_TOOL_CALL_BYTES_PER_ROUND;
+
+fn text_budget_error(
+    run_content: usize,
+    run_thinking: usize,
+    content_bytes: usize,
+    thinking_bytes: usize,
+) -> Option<String> {
+    if content_bytes > MAX_MODEL_BLOCK_BYTES {
+        return Some(format!(
+            "model response exceeded the {MAX_MODEL_BLOCK_BYTES} byte content limit"
+        ));
+    }
+    if run_content.saturating_add(content_bytes) > MAX_RUN_CONTENT_BYTES {
+        return Some(format!(
+            "run exceeded the {MAX_RUN_CONTENT_BYTES} byte cumulative content budget"
+        ));
+    }
+    if thinking_bytes > MAX_MODEL_BLOCK_BYTES {
+        return Some(format!(
+            "model reasoning exceeded the {MAX_MODEL_BLOCK_BYTES} byte thinking limit"
+        ));
+    }
+    if run_thinking.saturating_add(thinking_bytes) > MAX_RUN_THINKING_BYTES {
+        return Some(format!(
+            "run exceeded the {MAX_RUN_THINKING_BYTES} byte cumulative thinking budget"
+        ));
+    }
+    None
+}
+
+/// Validate a batch of finished tool calls before it is appended to the
+/// round. Returns the batch's serialized size on success.
+fn check_tool_batch(
+    calls: &[ToolCall],
+    ids: &[String],
+    round_calls: usize,
+    round_bytes: usize,
+    run_calls: usize,
+    run_bytes: usize,
+) -> Result<usize, String> {
+    if round_calls.saturating_add(calls.len()) > MAX_TOOL_CALLS_PER_ROUND {
+        return Err(format!(
+            "model returned more than {MAX_TOOL_CALLS_PER_ROUND} tool calls in one round"
+        ));
+    }
+    if run_calls
+        .saturating_add(round_calls)
+        .saturating_add(calls.len())
+        > MAX_RUN_TOOL_CALLS
+    {
+        return Err(format!(
+            "run exceeded the {MAX_RUN_TOOL_CALLS} cumulative tool-call budget"
+        ));
+    }
+    let mut batch_bytes = 0usize;
+    for (index, call) in calls.iter().enumerate() {
+        let serialized = serde_json::to_string(&call.function.arguments)
+            .map(|text| text.len())
+            .unwrap_or(usize::MAX);
+        let id_bytes = if ids.is_empty() {
+            0
+        } else {
+            ids.get(index).map(String::len).unwrap_or(0)
+        };
+        let size = serialized
+            .saturating_add(call.function.name.len())
+            .saturating_add(id_bytes);
+        if size > MAX_TOOL_ARG_BYTES {
+            return Err(format!(
+                "a tool call exceeded the {MAX_TOOL_ARG_BYTES} byte per-call argument limit"
+            ));
+        }
+        batch_bytes = batch_bytes.saturating_add(size);
+        if round_bytes.saturating_add(batch_bytes) > MAX_TOOL_CALL_BYTES_PER_ROUND {
+            return Err(format!(
+                "model tool-call arguments exceeded the {MAX_TOOL_CALL_BYTES_PER_ROUND} byte round limit"
+            ));
+        }
+        if run_bytes
+            .saturating_add(round_bytes)
+            .saturating_add(batch_bytes)
+            > MAX_RUN_TOOL_BYTES
+        {
+            return Err(format!(
+                "run exceeded the {MAX_RUN_TOOL_BYTES} byte cumulative tool-call budget"
+            ));
+        }
+    }
+    Ok(batch_bytes)
+}
+
 #[derive(Deserialize)]
 pub(crate) struct PromptRequest {
     pub(crate) prompt: String,
@@ -308,6 +418,64 @@ async fn abort_run(ctx: &mut RunCtx, message: &str) {
         .finish_run(
             &ctx.run_id,
             "aborted",
+            ctx.total_prompt_tokens as i64,
+            ctx.total_completion_tokens as i64,
+            ctx.wall.elapsed().as_millis() as i64,
+        )
+        .await;
+}
+
+/// A provider exceeded a round or cumulative run budget. Keep the partial
+/// text that was already streamed, record the terminal error, and end the
+/// run instead of letting the transcript or tool-call batch grow without bound.
+async fn abort_over_budget(
+    ctx: &mut RunCtx,
+    message: String,
+    thinking: &str,
+    content: &str,
+) {
+    if !thinking.is_empty() {
+        let hid = ctx
+            .record(
+                "thinking_delta",
+                serde_json::json!({ "text": thinking }),
+            )
+            .await;
+        crate::live_blocks::LIVE_BLOCKS.finish(
+            &ctx.run_id,
+            ctx.round,
+            "thinking",
+            hid.is_some(),
+        );
+    }
+    if !content.is_empty() {
+        let hid = ctx
+            .record(
+                "content_delta",
+                serde_json::json!({ "text": content }),
+            )
+            .await;
+        crate::live_blocks::LIVE_BLOCKS.finish(
+            &ctx.run_id,
+            ctx.round,
+            "content",
+            hid.is_some(),
+        );
+    }
+    let _ = emit(
+        &ctx.tx,
+        &StreamEvent::Error {
+            message: message.clone(),
+        },
+    )
+    .await;
+    ctx.record("error", serde_json::json!({ "message": message }))
+        .await;
+    ctx.state
+        .history
+        .finish_run(
+            &ctx.run_id,
+            "error",
             ctx.total_prompt_tokens as i64,
             ctx.total_completion_tokens as i64,
             ctx.wall.elapsed().as_millis() as i64,
@@ -1022,7 +1190,7 @@ enum PhaseRace<T> {
 }
 
 type InferenceStream =
-    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<InferenceChunk, ()>> + Send>>;
+    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<InferenceChunk, String>> + Send>>;
 
 /// One provider delta, normalized so the tool loop does not care which
 /// API produced it.
@@ -1840,7 +2008,12 @@ pub(crate) async fn run_tool_loop(
 
     // No round cap: the chain ends when the model stops calling tools or
     // when the user stops it. Every round waits for a human approval, so
-    // the loop only advances while someone keeps approving it.
+    // the loop only advances while someone keeps approving it. The
+    // cumulative budgets below bound the whole chain, not just one reply.
+    let mut run_content_bytes: usize = 0;
+    let mut run_thinking_bytes: usize = 0;
+    let mut run_tool_calls: usize = 0;
+    let mut run_tool_bytes: usize = 0;
     let mut round = 0usize;
     loop {
         round += 1;
@@ -1930,6 +2103,8 @@ pub(crate) async fn run_tool_loop(
         let mut thinking_acc = String::new();
         let mut tool_calls = Vec::new();
         let mut tool_call_ids: Vec<String> = Vec::new();
+        let mut tool_call_bytes: usize = 0;
+        let mut over_budget: Option<String> = None;
         let mut round_model = model.clone();
         let mut final_data: Option<ChatMessageFinalResponseData> = None;
         let mut round_reasoning_tokens: u64 = 0;
@@ -1943,14 +2118,22 @@ pub(crate) async fn run_tool_loop(
                 while skipped_reason.is_none() {
                     let poll = async {
                         match stream.next().await {
-                            Some(Ok(chunk)) => Some(chunk),
-                            Some(Err(_)) => None,
-                            None => None,
+                            Some(Ok(chunk)) => Ok(Some(chunk)),
+                            Some(Err(error)) => Err(error),
+                            None => Ok(None),
                         }
                     };
                     let chunk = match ctx.race_current(poll).await {
-                        PhaseRace::Done(Some(chunk)) => chunk,
-                        PhaseRace::Done(None) => break,
+                        PhaseRace::Done(Ok(Some(chunk))) => chunk,
+                        PhaseRace::Done(Ok(None)) => break,
+                        PhaseRace::Done(Err(error)) => {
+                            if error.starts_with(crate::providers::STREAM_LIMIT_ERROR_PREFIX) {
+                                over_budget = Some(error);
+                            } else {
+                                stream_failed = Some(error);
+                            }
+                            break;
+                        }
                         PhaseRace::Stopped => return,
                         PhaseRace::Ended(reason) => {
                             skipped_reason = Some(reason);
@@ -1969,6 +2152,15 @@ pub(crate) async fn run_tool_loop(
                     // and forward verbatim for live rendering.
                     if !chunk.content.is_empty() {
                         let delta = chunk.content.clone();
+                        if let Some(message) = text_budget_error(
+                            run_content_bytes,
+                            run_thinking_bytes,
+                            content_acc.len().saturating_add(delta.len()),
+                            thinking_acc.len(),
+                        ) {
+                            over_budget = Some(message);
+                            break;
+                        }
                         content_acc.push_str(&delta);
                         crate::live_blocks::LIVE_BLOCKS.append(&ctx.run_id, round, "content", &delta);
                         if !ctx
@@ -1993,6 +2185,22 @@ pub(crate) async fn run_tool_loop(
                     {
                         // Some servers replay the cumulative string; only
                         // forward the unseen suffix in that case.
+                        let projected = if thinking.starts_with(&thinking_acc)
+                            && thinking.len() >= thinking_acc.len()
+                        {
+                            thinking.len()
+                        } else {
+                            thinking_acc.len().saturating_add(thinking.len())
+                        };
+                        if let Some(message) = text_budget_error(
+                            run_content_bytes,
+                            run_thinking_bytes,
+                            content_acc.len(),
+                            projected,
+                        ) {
+                            over_budget = Some(message);
+                            break;
+                        }
                         let suffix = if thinking.len() > thinking_acc.len()
                             && thinking.starts_with(&thinking_acc)
                         {
@@ -2034,13 +2242,35 @@ pub(crate) async fn run_tool_loop(
                     // Ollama emits call batches as deltas, just like content.
                     // Replacing the vector here silently discards earlier calls.
                     // Grok sends the assembled calls once, on the done chunk.
-                    if chunk.tool_call_ids.is_empty() {
-                        tool_call_ids
-                            .extend(std::iter::repeat(String::new()).take(chunk.tool_calls.len()));
-                    } else {
-                        tool_call_ids.extend(chunk.tool_call_ids);
+                    let batch_calls = chunk.tool_calls;
+                    let batch_ids = chunk.tool_call_ids;
+                    let batch_bytes = match check_tool_batch(
+                        &batch_calls,
+                        &batch_ids,
+                        tool_calls.len(),
+                        tool_call_bytes,
+                        run_tool_calls,
+                        run_tool_bytes,
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(message) => {
+                            over_budget = Some(message);
+                            break;
+                        }
+                    };
+                    tool_call_bytes = tool_call_bytes.saturating_add(batch_bytes);
+                    // Keep one id per accepted call. Ignore extra ids a
+                    // malformed provider batch might attach.
+                    if !batch_calls.is_empty() {
+                        if batch_ids.is_empty() {
+                            tool_call_ids.extend(
+                                std::iter::repeat(String::new()).take(batch_calls.len()),
+                            );
+                        } else {
+                            tool_call_ids.extend(batch_ids.into_iter().take(batch_calls.len()));
+                        }
                     }
-                    tool_calls.extend(chunk.tool_calls);
+                    tool_calls.extend(batch_calls);
                     if chunk.done {
                         final_data = chunk.final_data.clone();
                         round_reasoning_tokens = chunk.reasoning_tokens;
@@ -2053,6 +2283,10 @@ pub(crate) async fn run_tool_loop(
             Err(e) => {
                 stream_failed = Some(e.to_string());
             }
+        }
+        if let Some(message) = over_budget {
+            abort_over_budget(&mut ctx, message, &thinking_acc, &content_acc).await;
+            return;
         }
 
         // A failed cloud round must not fall through to the local daemon
@@ -2103,33 +2337,75 @@ pub(crate) async fn run_tool_loop(
             match crate::providers::ollama::send_chat(&ollama, &retry).await {
                 Ok(resp) => {
                     round_model = resp.model.clone();
-                    if !resp.message.content.is_empty() {
-                        content_acc = resp.message.content.clone();
-                        crate::live_blocks::LIVE_BLOCKS.append(&ctx.run_id, round, "content", &content_acc);
-                        if !ctx
-                            .emit(&StreamEvent::ContentDelta {
+                    let content = resp.message.content;
+                    let thinking = resp.message.thinking.unwrap_or_default();
+                    let calls = resp.message.tool_calls;
+                    let batch_bytes = match text_budget_error(
+                        run_content_bytes,
+                        run_thinking_bytes,
+                        content.len(),
+                        thinking.len(),
+                    ) {
+                        Some(message) => {
+                            over_budget = Some(message);
+                            None
+                        }
+                        None => match check_tool_batch(
+                            &calls,
+                            &[],
+                            0,
+                            0,
+                            run_tool_calls,
+                            run_tool_bytes,
+                        ) {
+                            Ok(bytes) => Some(bytes),
+                            Err(message) => {
+                                over_budget = Some(message);
+                                None
+                            }
+                        },
+                    };
+                    if let Some(bytes) = batch_bytes {
+                        tool_call_bytes = bytes;
+                        content_acc = content;
+                        thinking_acc = thinking;
+                        tool_calls = calls;
+                        final_data = resp.final_data;
+                        if !content_acc.is_empty() {
+                            crate::live_blocks::LIVE_BLOCKS.append(
+                                &ctx.run_id,
                                 round,
-                                text: content_acc.clone(),
-                            })
-                            .await
-                        {
-                            return;
+                                "content",
+                                &content_acc,
+                            );
+                            if !ctx
+                                .emit(&StreamEvent::ContentDelta {
+                                    round,
+                                    text: content_acc.clone(),
+                                })
+                                .await
+                            {
+                                return;
+                            }
+                        }
+                        if !thinking_acc.is_empty() {
+                            crate::live_blocks::LIVE_BLOCKS.append(
+                                &ctx.run_id,
+                                round,
+                                "thinking",
+                                &thinking_acc,
+                            );
+                            if !ctx
+                                .emit_quiet(&StreamEvent::ThinkingDelta {
+                                    round,
+                                    text: thinking_acc.clone(),
+                                })
+                                .await
+                            {
+                                return;
+                            }
                         }
                     }
-                    if let Some(t) = resp.message.thinking.clone()
-                        && !t.is_empty()
-                    {
-                        thinking_acc = t.clone();
-                        crate::live_blocks::LIVE_BLOCKS.append(&ctx.run_id, round, "thinking", &t);
-                        if !ctx
-                            .emit_quiet(&StreamEvent::ThinkingDelta { round, text: t })
-                            .await
-                        {
-                            return;
-                        }
-                    }
-                    tool_calls = resp.message.tool_calls.clone();
-                    final_data = resp.final_data.clone();
                 }
                 Err(e) => {
                     let msg = stream_failed
@@ -2195,6 +2471,10 @@ pub(crate) async fn run_tool_loop(
             )
             .await;
         }
+        if let Some(message) = over_budget {
+            abort_over_budget(&mut ctx, message, &thinking_acc, &content_acc).await;
+            return;
+        }
 
         // Full accumulated text per round (deltas are live-only). Stored
         // under the wire names so replay renders through the same cases.
@@ -2214,6 +2494,14 @@ pub(crate) async fn run_tool_loop(
             .await;
             crate::live_blocks::LIVE_BLOCKS.finish(&ctx.run_id, round, "content", hid.is_some());
         }
+
+        // Commit this round to the cumulative run budget. Text is counted
+        // once here (including cumulative-replay thinking), not once per
+        // provider delta.
+        run_content_bytes = run_content_bytes.saturating_add(content_acc.len());
+        run_thinking_bytes = run_thinking_bytes.saturating_add(thinking_acc.len());
+        run_tool_calls = run_tool_calls.saturating_add(tool_calls.len());
+        run_tool_bytes = run_tool_bytes.saturating_add(tool_call_bytes);
 
         if skipped_reason.is_some() {
             let reason = skipped_reason.take().unwrap_or_default();
@@ -2352,11 +2640,13 @@ pub(crate) async fn run_tool_loop(
         // once (deltas can't be cleaned individually — tags split across
         // chunks). Live deltas already streamed as plain text, so this only
         // upgrades display, never replaces the raw text.
-        if !content_acc.is_empty() {
+        if !content_acc.is_empty()
+            && content_acc.len() <= crate::markdown::MAX_RENDER_BYTES
+        {
             let with_md = markdown_to_html(&content_acc);
             if raw_looks_like_html(&content_acc) || with_md != content_acc {
                 let cleaned = sanitize_model_html(&with_md);
-                if cleaned.contains('<') {
+                if cleaned.contains('<') && cleaned.len() <= crate::markdown::MAX_RENDER_BYTES {
                     ctx.record(
                         "content_html",
                         serde_json::json!({ "html": cleaned.clone() }),
@@ -3381,6 +3671,76 @@ mod protocol_tests {
             text: text.to_string(),
             round: 2,
         }
+    }
+
+    #[test]
+    fn model_text_budget_covers_one_round_and_the_whole_run() {
+        assert!(text_budget_error(0, 0, 0, 0).is_none());
+        assert!(
+            text_budget_error(0, 0, MAX_MODEL_BLOCK_BYTES + 1, 0)
+                .is_some_and(|message| message.contains("content limit"))
+        );
+        assert!(
+            text_budget_error(0, 0, 0, MAX_MODEL_BLOCK_BYTES + 1)
+                .is_some_and(|message| message.contains("thinking limit"))
+        );
+        assert!(
+            text_budget_error(MAX_RUN_CONTENT_BYTES, 0, 1, 0)
+                .is_some_and(|message| message.contains("cumulative content"))
+        );
+        assert!(
+            text_budget_error(0, MAX_RUN_THINKING_BYTES, 0, 1)
+                .is_some_and(|message| message.contains("cumulative thinking"))
+        );
+    }
+
+    #[test]
+    fn tool_batch_budget_counts_metadata_and_prior_rounds() {
+        let call = |name: &str, args: serde_json::Value| ToolCall {
+            function: ToolCallFunction {
+                name: name.to_string(),
+                arguments: args,
+            },
+        };
+        let calls = vec![call("run_cmd", serde_json::json!({"command": "pwd"}))];
+        let ids = vec!["call_1".to_string()];
+        let size = check_tool_batch(&calls, &ids, 0, 0, 0, 0).expect("small call");
+        assert!(size > 0);
+
+        assert!(
+            check_tool_batch(
+                &calls,
+                &ids,
+                MAX_TOOL_CALLS_PER_ROUND,
+                0,
+                0,
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            check_tool_batch(&calls, &ids, 0, 0, MAX_RUN_TOOL_CALLS, 0).is_err()
+        );
+        assert!(
+            check_tool_batch(
+                &calls,
+                &ids,
+                0,
+                0,
+                0,
+                MAX_RUN_TOOL_BYTES,
+            )
+            .is_err()
+        );
+
+        let oversized = vec![call(
+            "run_cmd",
+            serde_json::json!({"command": "x".repeat(MAX_TOOL_ARG_BYTES)}),
+        )];
+        assert!(
+            check_tool_batch(&oversized, &[], 0, 0, 0, 0)
+                .is_err_and(|message| message.contains("per-call"))
+        );
     }
 
     #[test]

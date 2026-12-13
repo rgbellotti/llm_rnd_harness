@@ -222,6 +222,11 @@ fn arguments_string(arguments: &Value) -> String {
 pub(crate) struct Accum {
     model: String,
     tools: BTreeMap<u32, PartialTool>,
+    /// Current serialized size of all tool ids, names, and arguments.
+    /// Kept incrementally so a fragmented call cannot grow this map
+    /// without bound before the tool loop sees the finished batch.
+    tool_bytes: usize,
+    tool_arg_too_large: bool,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub reasoning_tokens: u64,
@@ -232,6 +237,30 @@ pub(crate) struct Accum {
     /// limit — the harness surfaces that instead of showing a silently
     /// truncated answer.
     pub finish_reason: Option<String>,
+}
+
+impl Accum {
+    fn limit_error(&self) -> Option<String> {
+        if self.tools.len() > super::MAX_TOOL_CALLS_PER_RESPONSE {
+            return Some(format!(
+                "provider returned more than {} tool calls in one response",
+                super::MAX_TOOL_CALLS_PER_RESPONSE
+            ));
+        }
+        if self.tool_arg_too_large {
+            return Some(format!(
+                "tool-call arguments exceeded the {} byte per-call limit",
+                super::MAX_TOOL_ARG_BYTES_PER_CALL
+            ));
+        }
+        if self.tool_bytes > super::MAX_TOOL_CALL_BYTES_PER_RESPONSE {
+            return Some(format!(
+                "tool-call arguments exceeded the {} byte response limit",
+                super::MAX_TOOL_CALL_BYTES_PER_RESPONSE
+            ));
+        }
+        None
+    }
 }
 
 struct PartialTool {
@@ -435,26 +464,47 @@ fn absorb_tool_fragment(accum: &mut Accum, call: &Value) {
         .get("index")
         .and_then(|item| item.as_u64())
         .unwrap_or(0) as u32;
-    let tool = accum.tools.entry(index).or_insert_with(|| PartialTool {
-        id: String::new(),
-        name: String::new(),
-        arguments: String::new(),
-    });
-    if let Some(id) = call.get("id").and_then(|item| item.as_str())
-        && !id.is_empty()
+    let mut size_delta: isize = 0;
+    let mut arg_too_large = false;
     {
-        tool.id = id.to_string();
+        let tool = accum.tools.entry(index).or_insert_with(|| PartialTool {
+            id: String::new(),
+            name: String::new(),
+            arguments: String::new(),
+        });
+        if let Some(id) = call.get("id").and_then(|item| item.as_str())
+            && !id.is_empty()
+        {
+            size_delta -= tool.id.len() as isize;
+            tool.id = id.to_string();
+            size_delta += tool.id.len() as isize;
+        }
+        if let Some(function) = call.get("function") {
+            if let Some(name) = function.get("name").and_then(|item| item.as_str())
+                && !name.is_empty()
+            {
+                size_delta -= tool.name.len() as isize;
+                tool.name = name.to_string();
+                size_delta += tool.name.len() as isize;
+            }
+            if let Some(arguments) = function.get("arguments").and_then(|item| item.as_str()) {
+                tool.arguments.push_str(arguments);
+                size_delta += arguments.len() as isize;
+                arg_too_large = tool.arguments.len() > super::MAX_TOOL_ARG_BYTES_PER_CALL;
+            }
+        }
     }
-    let Some(function) = call.get("function") else {
-        return;
-    };
-    if let Some(name) = function.get("name").and_then(|item| item.as_str())
-        && !name.is_empty()
-    {
-        tool.name = name.to_string();
-    }
-    if let Some(arguments) = function.get("arguments").and_then(|item| item.as_str()) {
-        tool.arguments.push_str(arguments);
+    accum.apply_tool_size_delta(size_delta);
+    accum.tool_arg_too_large |= arg_too_large;
+}
+
+impl Accum {
+    fn apply_tool_size_delta(&mut self, delta: isize) {
+        if delta >= 0 {
+            self.tool_bytes = self.tool_bytes.saturating_add(delta as usize);
+        } else {
+            self.tool_bytes = self.tool_bytes.saturating_sub(delta.unsigned_abs());
+        }
     }
 }
 
@@ -475,7 +525,7 @@ pub(crate) struct ChatPiece {
 }
 
 pub(crate) struct GuardedStream {
-    inner: tokio_stream::wrappers::ReceiverStream<Result<ChatPiece, ()>>,
+    inner: tokio_stream::wrappers::ReceiverStream<Result<ChatPiece, String>>,
     reader: tokio::task::JoinHandle<()>,
 }
 
@@ -486,7 +536,7 @@ impl Drop for GuardedStream {
 }
 
 impl Stream for GuardedStream {
-    type Item = Result<ChatPiece, ()>;
+    type Item = Result<ChatPiece, String>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Pin::new(&mut self.get_mut().inner).poll_next(cx)
@@ -583,7 +633,8 @@ pub(crate) async fn stream_chat(
         }
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let text =
+                super::read_error_text(response, super::MAX_PROVIDER_ERROR_BYTES).await;
             return Err(format!(
                 "{} request failed ({status}): {}",
                 spec.display,
@@ -602,7 +653,7 @@ pub(crate) async fn stream_chat(
 async fn read_sse(
     label: &'static str,
     response: reqwest::Response,
-    tx: tokio::sync::mpsc::Sender<Result<ChatPiece, ()>>,
+    tx: tokio::sync::mpsc::Sender<Result<ChatPiece, String>>,
 ) {
     use tokio_stream::StreamExt as _;
     let started = Instant::now();
@@ -612,28 +663,69 @@ async fn read_sse(
     // to decode. A TCP chunk can end mid-character; decoding only what
     // is complete keeps every finished line in that chunk.
     let mut pending: Vec<u8> = Vec::new();
+    // Bytes of `buffer` already searched for a newline. Without this, an
+    // unterminated line would be rescanned from the start for every chunk.
+    let mut scanned = 0usize;
+    let mut received = 0usize;
     let mut bytes = response.bytes_stream();
     while let Some(chunk) = bytes.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => {
                 eprintln!("{label}: stream read failed: {error}");
-                let _ = tx.send(Err(())).await;
+                let _ = tx
+                    .send(Err(format!("{label}: stream read failed: {error}")))
+                    .await;
                 return;
             }
         };
+        received = received.saturating_add(chunk.len());
+        if received > super::MAX_PROVIDER_RESPONSE_BYTES {
+            let _ = tx
+                .send(Err(format!(
+                    "{} {label}: provider response exceeded the {} byte limit",
+                    super::STREAM_LIMIT_ERROR_PREFIX,
+                    super::MAX_PROVIDER_RESPONSE_BYTES
+                )))
+                .await;
+            return;
+        }
         pending.extend_from_slice(&chunk);
         while let Some(text) = super::take_decodable(&mut pending) {
             buffer.push_str(&text);
             let mut start = 0;
-            while let Some(pos) = buffer[start..].find('\n') {
-                let end = start + pos;
-                let line = buffer[start..end].trim_end_matches('\r').to_string();
+            while let Some(pos) = buffer[scanned..].find('\n') {
+                let end = scanned + pos;
+                let line_start = start;
+                let line_bytes = end - line_start;
                 start = end + 1;
+                scanned = start;
+                if line_bytes > super::MAX_PROVIDER_EVENT_BYTES {
+                    let _ = tx
+                        .send(Err(format!(
+                            "{} {label}: provider event exceeded the {} byte limit",
+                            super::STREAM_LIMIT_ERROR_PREFIX,
+                            super::MAX_PROVIDER_EVENT_BYTES
+                        )))
+                        .await;
+                    return;
+                }
+                let line = buffer[line_start..end]
+                    .trim_end_matches('\r')
+                    .to_string();
                 if line.is_empty() {
                     continue;
                 }
                 let step = push_sse_line(label, &mut accum, &line);
+                if let Some(error) = accum.limit_error() {
+                    let _ = tx
+                        .send(Err(format!(
+                            "{} {label}: {error}",
+                            super::STREAM_LIMIT_ERROR_PREFIX
+                        )))
+                        .await;
+                    return;
+                }
                 if !forward_deltas(&tx, &accum, step.deltas).await {
                     return;
                 }
@@ -643,13 +735,33 @@ async fn read_sse(
                 }
             }
             if start > 0 {
-                buffer = buffer[start..].to_string();
+                buffer.drain(..start);
+            }
+            scanned = buffer.len();
+            if buffer.len() > super::MAX_PROVIDER_EVENT_BYTES {
+                let _ = tx
+                    .send(Err(format!(
+                        "{} {label}: provider event exceeded the {} byte limit",
+                        super::STREAM_LIMIT_ERROR_PREFIX,
+                        super::MAX_PROVIDER_EVENT_BYTES
+                    )))
+                    .await;
+                return;
             }
         }
     }
     let trailing = buffer.trim().to_string();
     if !trailing.is_empty() {
         let step = push_sse_line(label, &mut accum, &trailing);
+        if let Some(error) = accum.limit_error() {
+            let _ = tx
+                .send(Err(format!(
+                    "{} {label}: {error}",
+                    super::STREAM_LIMIT_ERROR_PREFIX
+                )))
+                .await;
+            return;
+        }
         if !forward_deltas(&tx, &accum, step.deltas).await || step.finished {
             if step.finished {
                 let _ = tx.send(Ok(finish_piece(&accum, started.elapsed()))).await;
@@ -661,7 +773,7 @@ async fn read_sse(
 }
 
 async fn forward_deltas(
-    tx: &tokio::sync::mpsc::Sender<Result<ChatPiece, ()>>,
+    tx: &tokio::sync::mpsc::Sender<Result<ChatPiece, String>>,
     accum: &Accum,
     deltas: Vec<LiveDelta>,
 ) -> bool {
@@ -940,6 +1052,68 @@ mod tests {
         );
         let done = accum.finish();
         assert_eq!(done.calls[0].arguments, "{not json");
+    }
+
+    #[test]
+    fn fragmented_tool_calls_are_bounded_before_the_tool_loop() {
+        let mut accum = Accum::default();
+        for index in 0..=crate::providers::MAX_TOOL_CALLS_PER_RESPONSE {
+            let line = format!(
+                "data: {}",
+                serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+                    "index": index,
+                    "id": "call",
+                    "function": {"name": "run_cmd", "arguments": "{}"}
+                }]}}]})
+            );
+            push_sse_line("probe", &mut accum, &line);
+        }
+        assert!(
+            accum
+                .limit_error()
+                .is_some_and(|error| error.contains("more than")),
+            "{:?}",
+            accum.limit_error()
+        );
+
+        let mut accum = Accum::default();
+        let line = format!(
+            "data: {}",
+            serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call",
+                "function": {"name": "run_cmd", "arguments": "x".repeat(crate::providers::MAX_TOOL_ARG_BYTES_PER_CALL + 1)}
+            }]}}]})
+        );
+        push_sse_line("probe", &mut accum, &line);
+        assert!(
+            accum
+                .limit_error()
+                .is_some_and(|error| error.contains("per-call")),
+            "{:?}",
+            accum.limit_error()
+        );
+
+        let mut accum = Accum::default();
+        let fragment = "x".repeat(900_000);
+        for index in 0..5 {
+            let line = format!(
+                "data: {}",
+                serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+                    "index": index,
+                    "id": "call",
+                    "function": {"name": "run_cmd", "arguments": fragment.clone()}
+                }]}}]})
+            );
+            push_sse_line("probe", &mut accum, &line);
+        }
+        assert!(
+            accum
+                .limit_error()
+                .is_some_and(|error| error.contains("response limit")),
+            "{:?}",
+            accum.limit_error()
+        );
     }
 
     #[test]

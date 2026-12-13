@@ -1105,7 +1105,7 @@ Backend (`src/`, one concern per module):
 - `stream.rs` — NDJSON protocol and the tool-calling loop.
 - `server.rs` — `/generate`, `/approve`, `/config`, `/stop`, and `/history` handlers.
 
-Frontend (`web/`, one served page). A `cargo run` debug build reads these files on each request, so a browser refresh picks up script and style edits. A release build keeps the copies compiled into the binary:
+Frontend (`web/`, one served page). Every build serves the copies compiled into the binary. A debug build can opt into reading the workspace files on each request with `HARNESS_DEV_ASSETS=1`, so a browser refresh picks up script and style edits; that mode is for UI development because workspace-written script then runs with the page's token. Without the opt-in, the workspace tree is only the source the binary was built from:
 
 - `index.html` — markup with `/*__APP_CSS__*/` / `/*__APP_JS__*/` slots.
 - `style.css` — all styles.

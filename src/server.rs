@@ -32,8 +32,7 @@ pub(crate) async fn render_handler(
     // The markdown/math parser is CPU-bound. Restored responses are
     // display-only, so refuse absurd inputs rather than letting a large
     // body occupy an async worker.
-    const MAX_RENDER_CONTENT_BYTES: usize = 4 * 1024 * 1024;
-    if payload.content.len() > MAX_RENDER_CONTENT_BYTES {
+    if payload.content.len() > crate::markdown::MAX_RENDER_BYTES {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             "Response too large to re-render; view it as text instead.".to_string(),
